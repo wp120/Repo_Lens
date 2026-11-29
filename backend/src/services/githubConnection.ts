@@ -24,6 +24,10 @@ import {
   type OAuthStateStore,
   type RefreshLock,
 } from "./githubOAuthRedis.js";
+import type {
+  UserInstallationReader,
+  UserInstallationSummary,
+} from "./githubAppInstallationStatus.js";
 import { createTokenCipher, type TokenCipher } from "./tokenEncryption.js";
 
 const TOKEN_EXPIRY_SKEW_MS = 60_000;
@@ -114,12 +118,15 @@ export const prismaGithubConnectionStore: GithubConnectionStore = {
 export type AuthorizationOutcome =
   "connected" | "cancelled" | "invalid_state" | "failed";
 
+export type PublicInstallationStatus = UserInstallationSummary;
+
 export interface PublicConnectionStatus {
   connected: boolean;
   status: "connected" | "reconnection_required" | null;
   username: string | null;
   connectedAt: string | null;
   accessTokenExpiresAt: string | null;
+  installations: PublicInstallationStatus[];
 }
 
 export interface GitHubConnectionService {
@@ -143,6 +150,7 @@ export interface GitHubConnectionServiceDependencies {
   cipher?: TokenCipher;
   redis?: OAuthRedis;
   lock?: RefreshLock;
+  installationReader?: UserInstallationReader;
   now?: () => number;
   sleep?: (ms: number) => Promise<void>;
   onError?: (message: string) => void;
@@ -260,9 +268,13 @@ export function createGitHubConnectionService(
           username: null,
           connectedAt: null,
           accessTokenExpiresAt: null,
+          installations: [],
         };
       }
 
+      const installations = dependencies.installationReader
+        ? await dependencies.installationReader.listForUser(userId)
+        : [];
       return {
         connected: connection.status === "connected",
         status:
@@ -272,6 +284,7 @@ export function createGitHubConnectionService(
         username: connection.githubUsername,
         connectedAt: connection.connectedAt.toISOString(),
         accessTokenExpiresAt: connection.accessTokenExpiresAt.toISOString(),
+        installations,
       };
     },
 

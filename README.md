@@ -167,6 +167,21 @@ Register `GITHUB_OAUTH_CALLBACK_URL` as a callback URL in the GitHub App setting
 
 Generate `GITHUB_TOKEN_ENCRYPTION_KEY` with `openssl rand -base64 32` and keep it stable: rotating the key makes existing stored credentials unreadable. All backend instances must share the same Redis because OAuth state and refresh locks are stored there, not in process memory.
 
+### GitHub App installation (Phase 3)
+
+An authenticated user with an active GitHub connection can start an installation from **Settings → GitHub**. The backend stores a short-lived, single-use, hashed state in Redis (in a namespace separate from OAuth state) and redirects to `https://github.com/apps/<GITHUB_APP_SLUG>/installations/new?state=<state>`.
+
+GitHub redirects to the Setup URL after installation. The setup callback consumes the state atomically, re-reads the connection, obtains a valid user access token through the Phase 2 token service, and pages through `GET /user/installations`. The callback `installation_id` is never trusted by itself: the installation must appear in the authenticated user's accessible installations and match both `GITHUB_APP_ID` and `GITHUB_APP_SLUG`. Personal installations must belong to the connected GitHub user; organization installations are authorized by the user's access to that installation. Pending administrator approvals (`setup_action=request`) do not create an installation record. Installation metadata is persisted per RepoLens user, and the same installation cannot be transferred to another user.
+
+`GET /api/integrations/github/status` returns only safe installation metadata (ID, account login/type, and suspension state) for the current user. Settings shows active installations and replaces the install action with an “Add another installation” link after a successful installation.
+
+Configure these values in the GitHub App dashboard:
+
+- Local Setup URL: `http://127.0.0.1:3001/api/integrations/github/setup`
+- Production Setup URL: `https://<your-api-domain>/api/integrations/github/setup`
+
+The Setup URL is different from `GITHUB_OAUTH_CALLBACK_URL`. Webhooks remain disabled in this phase, and no installation access tokens are generated or stored.
+
 For production:
 
 - Serve both frontend and API over HTTPS.
@@ -187,7 +202,9 @@ For production:
 | `GET`    | `/api/auth/csrf`                    | Get a session CSRF token                  |
 | `GET`    | `/api/integrations/github/connect`  | Start GitHub authorization (redirect)     |
 | `GET`    | `/api/integrations/github/callback` | Complete GitHub authorization             |
-| `GET`    | `/api/integrations/github/status`   | Get the current user's GitHub connection  |
+| `GET`    | `/api/integrations/github/status`   | Get GitHub connection and installation status |
+| `GET`    | `/api/integrations/github/install`  | Start a verified GitHub App installation   |
+| `GET`    | `/api/integrations/github/setup`    | GitHub App Setup URL callback              |
 | `DELETE` | `/api/integrations/github`          | Disconnect the GitHub account             |
 | `GET`    | `/api/repositories`                 | List accessible repositories and branches |
 | `POST`   | `/api/repositories/resolve`         | Resolve a GitHub repository URL           |
@@ -222,7 +239,10 @@ The following variables are available in `.env.example`. Provider-specific value
 | `GITHUB_OAUTH_CALLBACK_URL`      | Registered GitHub App callback URL                               |
 | `GITHUB_OAUTH_STATE_TTL_SECONDS` | OAuth state lifetime in seconds (default: 600)                   |
 | `GITHUB_TOKEN_ENCRYPTION_KEY`    | Base64-encoded 32-byte AES key for stored tokens                 |
-| `GITHUB_APP_ID`                  | GitHub App ID (reserved for later phases)                        |
+| `GITHUB_APP_ID`                  | GitHub App ID, verified against installation responses            |
+| `GITHUB_APP_SLUG`                | GitHub App URL slug used to build the installation URL            |
+| `GITHUB_APP_SETUP_URL`           | Setup URL configured in the GitHub App dashboard                  |
+| `GITHUB_INSTALL_STATE_TTL_SECONDS` | Installation state lifetime in seconds (default: 600)           |
 | `GITHUB_APP_PRIVATE_KEY`         | GitHub App private key (reserved for later phases)               |
 | `VOYAGE_API_KEY`                 | Voyage embeddings API key                                        |
 | `AI_PROVIDER`                    | Chat provider, such as the configured OpenAI-compatible provider |

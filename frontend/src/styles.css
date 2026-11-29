@@ -1722,6 +1722,12 @@ a {
   font-size: 11px;
 }
 
+.settings-notice.pending {
+  border-color: #5d4b2e;
+  background: #e3b34110;
+  color: #e8ce91;
+}
+
 .settings-notice.error {
   border-color: #5d3b3b;
   background: #ef777710;
@@ -1758,6 +1764,14 @@ a {
 .integration-connected span:not(.connection-dot) {
   color: var(--muted);
   font-size: 11px;
+}
+
+.integration-connected .installation-summary {
+  color: #d6ebc0;
+}
+
+.integration-connected .installation-suspended {
+  color: #e8ce91;
 }
 
 .settings-empty {

@@ -479,6 +479,7 @@ function controllerHarness() {
           username: null,
           connectedAt: null,
           accessTokenExpiresAt: null,
+          installations: [],
         };
       },
       async disconnect(userId) {

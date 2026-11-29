@@ -1,4 +1,5 @@
 import type { RequestHandler } from "express";
+import { prismaUserInstallationReader } from "../services/githubAppInstallationStatus.js";
 import {
   createGitHubConnectionService,
   type AuthorizationOutcome,
@@ -87,5 +88,7 @@ export function createGitHubConnectionController(
 }
 
 export const githubConnectionController = createGitHubConnectionController(
-  createGitHubConnectionService(),
+  createGitHubConnectionService({
+    installationReader: prismaUserInstallationReader,
+  }),
 );
