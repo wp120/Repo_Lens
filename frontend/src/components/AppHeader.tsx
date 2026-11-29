@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { useNavigate } from "react-router-dom";
+import { Link, useNavigate } from "react-router-dom";
 import { useAuth } from "../hooks/useAuth";
 import { Icon } from "./Icon";
 
@@ -11,7 +11,6 @@ export function AppHeader({
   const { user, signOut, isLoading } = useAuth();
   const [menuOpen, setMenuOpen] = useState(false);
   const [message, setMessage] = useState("");
-  const [githubConnectedPreview, setGitHubConnectedPreview] = useState(false);
   const navigate = useNavigate();
 
   async function handleLogout() {
@@ -47,31 +46,14 @@ export function AppHeader({
       </a>
       <div className="header-spacer" />
       <div className="github-connection">
-        <span
-          className={`connection-dot ${githubConnectedPreview ? "connected" : ""}`}
-        />
-        <span>
-          {githubConnectedPreview
-            ? "GitHub connected · Preview"
-            : "GitHub not connected"}
-        </span>
-        <button
+        <Link
           className="text-button connect-button"
-          onClick={() => {
-            if (import.meta.env.DEV) {
-              setGitHubConnectedPreview((connected) => !connected);
-              setMessage(
-                "Preview status only. No GitHub OAuth connection was made.",
-              );
-            } else {
-              setMessage("GitHub connection will be available soon.");
-            }
-          }}
-          type="button"
+          title="Manage GitHub connection"
+          to="/settings"
         >
           <Icon name="github" />
-          {githubConnectedPreview ? "Disconnect" : "Connect"}
-        </button>
+          GitHub
+        </Link>
       </div>
       <div className="account-wrap">
         <button

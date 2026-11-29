@@ -269,16 +269,15 @@ export function AppSidebar({
             <Icon name="add" />
             <span>Add repository</span>
           </button>
-          <button
-            className="sidebar-link settings-link"
-            onClick={() =>
-              setNotice("Workspace settings will be available soon.")
+          <NavLink
+            className={({ isActive }) =>
+              `sidebar-link settings-link ${isActive ? "sidebar-link-active" : ""}`
             }
-            type="button"
+            to="/settings"
           >
             <Icon name="settings" />
             <span>Settings</span>
-          </button>
+          </NavLink>
         </div>
       </aside>
     </>

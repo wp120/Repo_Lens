@@ -6,6 +6,7 @@ import { errorHandler } from "./middleware/errorHandler.js";
 import { healthRouter } from "./routes/health.js";
 import { repositoriesRouter } from "./routes/repositories.js";
 import { conversationsRouter } from "./routes/conversations.js";
+import { githubConnectionRouter } from "./routes/githubConnection.js";
 
 export const app = express();
 
@@ -25,4 +26,5 @@ app.use("/api/health", healthRouter);
 app.use("/api/auth", authRouter);
 app.use("/api/repositories", repositoriesRouter);
 app.use("/api/conversations", conversationsRouter);
+app.use("/api/integrations/github", githubConnectionRouter);
 app.use(errorHandler);

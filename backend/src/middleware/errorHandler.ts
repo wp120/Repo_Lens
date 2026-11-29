@@ -1,4 +1,5 @@
 import type { ErrorRequestHandler } from "express";
+import { GitHubOAuthConfigurationError } from "../config/githubOAuth.js";
 
 export const errorHandler: ErrorRequestHandler = (
   error,
@@ -13,6 +14,14 @@ export const errorHandler: ErrorRequestHandler = (
 
   if (isBadRequestError(error)) {
     response.status(error.status).json({ error: error.message });
+    return;
+  }
+
+  // Configuration messages are static and contain no credentials, so they can
+  // be logged verbatim. Other errors stay redacted to avoid leaking secrets.
+  if (error instanceof GitHubOAuthConfigurationError) {
+    console.error(`GitHub OAuth configuration error: ${error.message}`);
+    response.status(500).json({ error: "Server configuration is incomplete." });
     return;
   }
 
