@@ -136,7 +136,7 @@ The backend checks repository and file limits before enqueueing the branch. Once
 4. Stores chunks and vectors in PostgreSQL.
 5. Marks the branch `ready`, or `failed` with an error that is visible in the dashboard.
 
-Private repositories and GitHub OAuth connections are not currently supported by the UI.
+Private repository URLs can be submitted after GitHub App authorization (see Phase 5 below). GitHub account connection is managed from **Settings → GitHub**.
 
 ## Conversations
 
@@ -157,6 +157,43 @@ Email/password accounts use bcrypt password hashes. Sessions are stored in Redis
 
 State-changing authenticated requests require a CSRF token obtained from `GET /api/auth/csrf`. Authentication and CSRF endpoints are also rate-limited. Set `FRONTEND_ORIGIN` to the exact browser origin that may call the API.
 
+### GitHub account connection (Phase 2)
+
+An authenticated user can connect a GitHub account from **Settings → GitHub**. The backend uses the GitHub App web application flow with a short-lived, single-use OAuth state and PKCE (`S256`) stored in Redis. The callback exchanges the authorization code for an expiring user access token and refresh token, verifies the account with `GET /user`, and associates GitHub's stable numeric user ID with the RepoLens user.
+
+Tokens are encrypted at rest with AES-256-GCM using `GITHUB_TOKEN_ENCRYPTION_KEY` and are never returned to the browser. The reusable backend token service refreshes expiring access tokens under a Redis lock with refresh-token rotation; if a refresh token expires or is revoked, the connection is marked as requiring reconnection. Disconnect revokes the GitHub authorization where possible and removes only that user's association.
+
+Register `GITHUB_OAUTH_CALLBACK_URL` as a callback URL in the GitHub App settings. It must match the value used for authorization and token exchange exactly. Enable expiring user access tokens for the app so GitHub returns both an access token and a refresh token. Requesting `offline_access` is for expiring tokens only; it does not grant repository permissions.
+
+Generate `GITHUB_TOKEN_ENCRYPTION_KEY` with `openssl rand -base64 32` and keep it stable: rotating the key makes existing stored credentials unreadable. All backend instances must share the same Redis because OAuth state and refresh locks are stored there, not in process memory.
+
+### GitHub App installation (Phase 3)
+
+An authenticated user with an active GitHub connection can start an installation from **Settings → GitHub**. The backend stores a short-lived, single-use, hashed state in Redis (in a namespace separate from OAuth state) and redirects to `https://github.com/apps/<GITHUB_APP_SLUG>/installations/new?state=<state>`.
+
+GitHub redirects to the Setup URL after installation. The setup callback consumes the state atomically, re-reads the connection, obtains a valid user access token through the Phase 2 token service, and pages through `GET /user/installations`. The callback `installation_id` is never trusted by itself: the installation must appear in the authenticated user's accessible installations and match both `GITHUB_APP_ID` and `GITHUB_APP_SLUG`. Personal installations must belong to the connected GitHub user; organization installations are authorized by the user's access to that installation. Pending administrator approvals (`setup_action=request`) do not create an installation record. Installation metadata is persisted per RepoLens user, and the same installation cannot be transferred to another user.
+
+`GET /api/integrations/github/status` returns only safe installation metadata (ID, account login/type, and suspension state) for the current user. Settings shows active installations and replaces the install action with an “Add another installation” link after a successful installation.
+
+Configure these values in the GitHub App dashboard:
+
+- Local Setup URL: `http://127.0.0.1:3001/api/integrations/github/setup`
+- Production Setup URL: `https://<your-api-domain>/api/integrations/github/setup`
+
+The Setup URL is different from `GITHUB_OAUTH_CALLBACK_URL`. Webhooks remain disabled in this phase. Installation access tokens are minted on demand with the App private key, cached in Redis until shortly before GitHub expires them, and are never stored in the database or job payloads.
+
+### Private repository authorization (Phase 5)
+
+Public repository URLs keep the existing unauthenticated resolution path. When GitHub reports that a repository is private or not publicly accessible, the backend authorizes it through the signed-in user's GitHub connection: it reads only that user's App installations, re-checks that each installation is still visible to the user, mints an installation token through the Phase 4 service, requires `Contents: read`, resolves repository metadata with that token, and confirms the repository is in the installation's own repository listing (including installations configured for selected repositories). Suspended, uninstalled and inaccessible installations are skipped, while rate limits and network failures produce a retryable error instead of an authorization failure.
+
+The submission responses and ingestion job carry only the successful installation's ID as authorization context for Phase 6. No access token is written to the database or to a BullMQ payload.
+
+### Private repository ingestion (Phase 6)
+
+Private submissions reuse the same ingestion pipeline. The pre-enqueue limit checks and the BullMQ worker build one installation-aware fetcher from the server-authorized installation ID and the persisted numeric GitHub repository ID. Every GitHub request asks the shared Phase 4 token service for a token, so an expired token is renewed automatically during a long-running ingestion without restarting the job. Tokens are repository-scoped, request only `Contents: read`, are never taken from `GITHUB_TOKEN`, and are never sent to another host or redirect. Public repositories keep the original unauthenticated path.
+
+Revocation, suspension, and removed repository access permanently fail the attempt: staged data is cleaned up under the attempt/processing-token guard while the previously published index stays active, and BullMQ does not retry. Network errors, 5xx responses, and rate limits remain retryable with bounded exponential backoff (`REPOLENS_INGESTION_ATTEMPTS`, `REPOLENS_INGESTION_BACKOFF_MS`). Access tokens and App credentials are never placed in job payloads, the database, or logs.
+
 For production:
 
 - Serve both frontend and API over HTTPS.
@@ -167,23 +204,29 @@ For production:
 
 ## API overview
 
-| Method   | Route                              | Purpose                                   |
-| -------- | ---------------------------------- | ----------------------------------------- |
-| `GET`    | `/api/health`                      | API and dependency health                 |
-| `POST`   | `/api/auth/register`               | Register an account                       |
-| `POST`   | `/api/auth/login`                  | Start a session                           |
-| `POST`   | `/api/auth/logout`                 | End a session                             |
-| `GET`    | `/api/auth/me`                     | Get the current user                      |
-| `GET`    | `/api/auth/csrf`                   | Get a session CSRF token                  |
-| `GET`    | `/api/repositories`                | List accessible repositories and branches |
-| `POST`   | `/api/repositories/resolve`        | Resolve a GitHub repository URL           |
-| `POST`   | `/api/repositories/ingest`         | Start branch ingestion                    |
-| `GET`    | `/api/conversations?branchId=<id>` | List branch conversations                 |
-| `POST`   | `/api/conversations`               | Create a conversation                     |
-| `GET`    | `/api/conversations/:id`           | Retrieve conversation history             |
-| `PATCH`  | `/api/conversations/:id`           | Rename a conversation                     |
-| `DELETE` | `/api/conversations/:id`           | Delete a conversation                     |
-| `POST`   | `/api/conversations/:id/messages`  | Send a user message                       |
+| Method   | Route                               | Purpose                                   |
+| -------- | ----------------------------------- | ----------------------------------------- |
+| `GET`    | `/api/health`                       | API and dependency health                 |
+| `POST`   | `/api/auth/register`                | Register an account                       |
+| `POST`   | `/api/auth/login`                   | Start a session                           |
+| `POST`   | `/api/auth/logout`                  | End a session                             |
+| `GET`    | `/api/auth/me`                      | Get the current user                      |
+| `GET`    | `/api/auth/csrf`                    | Get a session CSRF token                  |
+| `GET`    | `/api/integrations/github/connect`  | Start GitHub authorization (redirect)     |
+| `GET`    | `/api/integrations/github/callback` | Complete GitHub authorization             |
+| `GET`    | `/api/integrations/github/status`   | Get GitHub connection and installation status |
+| `GET`    | `/api/integrations/github/install`  | Start a verified GitHub App installation   |
+| `GET`    | `/api/integrations/github/setup`    | GitHub App Setup URL callback              |
+| `DELETE` | `/api/integrations/github`          | Disconnect the GitHub account             |
+| `GET`    | `/api/repositories`                 | List accessible repositories and branches |
+| `POST`   | `/api/repositories/resolve`         | Resolve a GitHub repository URL           |
+| `POST`   | `/api/repositories/ingest`          | Start branch ingestion                    |
+| `GET`    | `/api/conversations?branchId=<id>`  | List branch conversations                 |
+| `POST`   | `/api/conversations`                | Create a conversation                     |
+| `GET`    | `/api/conversations/:id`            | Retrieve conversation history             |
+| `PATCH`  | `/api/conversations/:id`            | Rename a conversation                     |
+| `DELETE` | `/api/conversations/:id`            | Delete a conversation                     |
+| `POST`   | `/api/conversations/:id/messages`   | Send a user message                       |
 
 Repository and conversation routes require authentication. Most state-changing routes also require the session CSRF token.
 
@@ -191,24 +234,34 @@ Repository and conversation routes require authentication. Most state-changing r
 
 The following variables are available in `.env.example`. Provider-specific values can remain empty when the corresponding feature is not used locally.
 
-| Variable              | Purpose                                                          |
-| --------------------- | ---------------------------------------------------------------- |
-| `DATABASE_URL`        | PostgreSQL connection string                                     |
-| `REDIS_URL`           | Redis connection string                                          |
-| `SESSION_SECRET`      | Redis session signing secret                                     |
-| `SESSION_COOKIE_NAME` | Session cookie name                                              |
-| `FRONTEND_ORIGIN`     | Allowed Vite/browser origin                                      |
-| `VITE_API_URL`        | Optional frontend API base URL                                   |
-| `COOKIE_SECURE`       | Enables secure cookies                                           |
-| `COOKIE_SAME_SITE`    | Cookie SameSite policy                                           |
-| `PORT`                | Backend API port                                                 |
-| `GITHUB_TOKEN`        | GitHub REST API token                                            |
-| `VOYAGE_API_KEY`      | Voyage embeddings API key                                        |
-| `AI_PROVIDER`         | Chat provider, such as the configured OpenAI-compatible provider |
-| `AI_API_KEY`          | Chat provider API key                                            |
-| `AI_CHAT_MODEL`       | Chat model identifier                                            |
-| `AI_EMBEDDING_MODEL`  | Embedding model identifier, if used by provider configuration    |
-| `AI_BASE_URL`         | Optional OpenAI-compatible provider base URL                     |
+| Variable                         | Purpose                                                          |
+| -------------------------------- | ---------------------------------------------------------------- |
+| `DATABASE_URL`                   | PostgreSQL connection string                                     |
+| `REDIS_URL`                      | Redis connection string                                          |
+| `SESSION_SECRET`                 | Redis session signing secret                                     |
+| `SESSION_COOKIE_NAME`            | Session cookie name                                              |
+| `FRONTEND_ORIGIN`                | Allowed Vite/browser origin                                      |
+| `VITE_API_URL`                   | Optional frontend API base URL                                   |
+| `COOKIE_SECURE`                  | Enables secure cookies                                           |
+| `COOKIE_SAME_SITE`               | Cookie SameSite policy                                           |
+| `PORT`                           | Backend API port                                                 |
+| `GITHUB_TOKEN`                   | GitHub REST API token for public repository ingestion            |
+| `GITHUB_CLIENT_ID`               | GitHub App client ID for the web application flow                |
+| `GITHUB_CLIENT_SECRET`           | GitHub App client secret (backend only)                          |
+| `GITHUB_OAUTH_CALLBACK_URL`      | Registered GitHub App callback URL                               |
+| `GITHUB_OAUTH_STATE_TTL_SECONDS` | OAuth state lifetime in seconds (default: 600)                   |
+| `GITHUB_TOKEN_ENCRYPTION_KEY`    | Base64-encoded 32-byte AES key for stored tokens                 |
+| `GITHUB_APP_ID`                  | GitHub App ID, verified against installation responses            |
+| `GITHUB_APP_SLUG`                | GitHub App URL slug used to build the installation URL            |
+| `GITHUB_APP_SETUP_URL`           | Setup URL configured in the GitHub App dashboard                  |
+| `GITHUB_INSTALL_STATE_TTL_SECONDS` | Installation state lifetime in seconds (default: 600)           |
+| `GITHUB_APP_PRIVATE_KEY`         | RSA private key for App JWTs (`\n` escapes allowed)              |
+| `VOYAGE_API_KEY`                 | Voyage embeddings API key                                        |
+| `AI_PROVIDER`                    | Chat provider, such as the configured OpenAI-compatible provider |
+| `AI_API_KEY`                     | Chat provider API key                                            |
+| `AI_CHAT_MODEL`                  | Chat model identifier                                            |
+| `AI_EMBEDDING_MODEL`             | Embedding model identifier, if used by provider configuration    |
+| `AI_BASE_URL`                    | Optional OpenAI-compatible provider base URL                     |
 
 Ingestion limits and retrieval tuning can also be configured with environment variables. See `backend/src/config/ingestionLimits.ts`, `backend/src/config/voyageRateLimits.ts`, and [background jobs](backend/src/jobs/README.md) for defaults.
 

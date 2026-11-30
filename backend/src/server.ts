@@ -13,10 +13,15 @@ import {
 } from "./jobs/chunkEmbeddingWorker.js";
 import { closeChunkEmbeddingQueue } from "./jobs/chunkEmbeddingQueue.js";
 import { closeVoyageRateLimiter } from "./services/voyageRateLimiter.js";
+import {
+  closeOAuthRedis,
+  connectOAuthRedis,
+} from "./services/githubOAuthRedis.js";
 
 const port = Number(process.env.PORT ?? 3001);
 
 await sessionRedis.connect();
+await connectOAuthRedis();
 startIngestionWorker();
 startChunkEmbeddingWorker();
 const server = app.listen(port, () => {
@@ -34,6 +39,7 @@ for (const signal of ["SIGINT", "SIGTERM"] as const) {
         closeIngestionWorker(),
         closeChunkEmbeddingWorker(),
         closeVoyageRateLimiter(),
+        closeOAuthRedis(),
       ]).finally(() => process.exit(0));
     });
   });

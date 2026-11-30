@@ -13,11 +13,57 @@ model User {
   email        String                @unique @db.VarChar(320)
   passwordHash String                @map("password_hash") @db.VarChar(255)
   createdAt    DateTime              @default(now()) @map("created_at") @db.Timestamptz(6)
-  branchAccess UserBranchAccess[]
-  ingestions   UserBranchIngestion[]
-  conversations Conversation[]
+  branchAccess     UserBranchAccess[]
+  ingestions       UserBranchIngestion[]
+  conversations         Conversation[]
+  githubConnection      GithubConnection?
+  githubAppInstallations GithubAppInstallation[]
 
   @@map("users")
+}
+
+model GithubConnection {
+  id                     String   @id @default(uuid()) @db.Uuid
+  userId                 String   @unique @map("user_id") @db.Uuid
+  githubUserId           BigInt   @unique @map("github_user_id")
+  githubUsername         String   @map("github_username") @db.VarChar(255)
+  accessTokenCiphertext  String   @map("access_token_ciphertext") @db.Text
+  refreshTokenCiphertext String   @map("refresh_token_ciphertext") @db.Text
+  accessTokenExpiresAt   DateTime @map("access_token_expires_at") @db.Timestamptz(6)
+  refreshTokenExpiresAt  DateTime @map("refresh_token_expires_at") @db.Timestamptz(6)
+  status                 String   @default("connected") @db.VarChar(32)
+  connectedAt            DateTime @default(now()) @map("connected_at") @db.Timestamptz(6)
+  updatedAt              DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+  user                   User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  appInstallations       GithubAppInstallation[]
+
+  @@map("github_connections")
+}
+
+model GithubAppInstallation {
+  id                  String           @id @default(uuid()) @db.Uuid
+  installationId      BigInt           @unique @map("installation_id")
+  userId              String           @map("user_id") @db.Uuid
+  githubConnectionId  String           @map("github_connection_id") @db.Uuid
+  githubUserId        BigInt           @map("github_user_id")
+  accountId           BigInt           @map("account_id")
+  accountLogin        String           @map("account_login") @db.VarChar(255)
+  accountType         String           @map("account_type") @db.VarChar(32)
+  repositorySelection String           @map("repository_selection") @db.VarChar(16)
+  permissions         Json
+  githubCreatedAt     DateTime         @map("github_created_at") @db.Timestamptz(6)
+  githubUpdatedAt     DateTime         @map("github_updated_at") @db.Timestamptz(6)
+  suspendedAt         DateTime?        @map("suspended_at") @db.Timestamptz(6)
+  suspendedBy         String?          @map("suspended_by") @db.VarChar(255)
+  isSuspended         Boolean          @default(false) @map("is_suspended")
+  createdAt           DateTime         @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt           DateTime         @updatedAt @map("updated_at") @db.Timestamptz(6)
+  user                User             @relation(fields: [userId], references: [id], onDelete: Cascade)
+  connection          GithubConnection @relation(fields: [githubConnectionId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@index([githubConnectionId])
+  @@map("github_app_installations")
 }
 
 model Repository {

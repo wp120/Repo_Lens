@@ -1,4 +1,4 @@
-import { Worker, type Job } from "bullmq";
+import { UnrecoverableError, Worker, type Job } from "bullmq";
 import { createHash, randomUUID } from "node:crypto";
 import { createRedisConnection } from "../config/redis.js";
 import { ingestionLimits } from "../config/ingestionLimits.js";
@@ -9,6 +9,10 @@ import {
   type GitHubIngestionLimits,
   type RepositoryFileInventory,
 } from "../services/githubIngestionLimits.js";
+import {
+  createInstallationFetch,
+  isPermanentGitHubAuthorizationError,
+} from "../services/githubInstallationFetch.js";
 import {
   getGitHubJson,
   GitHubRepositoryError,
@@ -36,21 +40,28 @@ export interface IngestionWorkerDependencies {
   prisma: typeof defaultPrisma;
   chunkStore: CodeChunkStore;
   enqueueBatchEmbeddings?: (job: ChunkEmbeddingJob) => Promise<void>;
+  createInstallationFetcher?: (context: {
+    installationId: string | bigint | number;
+    repositoryId: bigint;
+  }) => typeof fetch;
   resolveCommit: (
     owner: string,
     repo: string,
     branchName: string,
+    fetcher?: typeof fetch,
   ) => Promise<string>;
   fetchTree: (
     owner: string,
     repo: string,
     commitSha: string,
     limits?: GitHubIngestionLimits,
+    fetcher?: typeof fetch,
   ) => Promise<RepositoryFileInventory>;
   fetchContent: (
     owner: string,
     repo: string,
     blobSha: string,
+    fetcher?: typeof fetch,
   ) => Promise<string>;
   chunker: (
     filePath: string,
@@ -111,12 +122,13 @@ export const defaultWorkerDependencies: IngestionWorkerDependencies = {
   prisma: defaultPrisma,
   chunkStore: prismaCodeChunkStore,
   enqueueBatchEmbeddings: (job) => enqueueChunkEmbeddings(job),
-  resolveCommit: (owner, repo, branch) =>
-    resolveBranchCommit(owner, repo, branch),
-  fetchTree: (owner, repo, commitSha, limits) =>
-    fetchRepositoryFiles(owner, repo, commitSha, limits),
-  fetchContent: (owner, repo, blobSha) =>
-    fetchBlobContent(owner, repo, blobSha),
+  createInstallationFetcher: (context) => createInstallationFetch(context),
+  resolveCommit: (owner, repo, branch, fetcher) =>
+    resolveBranchCommit(owner, repo, branch, fetcher),
+  fetchTree: (owner, repo, commitSha, limits, fetcher) =>
+    fetchRepositoryFiles(owner, repo, commitSha, limits, fetcher),
+  fetchContent: (owner, repo, blobSha, fetcher) =>
+    fetchBlobContent(owner, repo, blobSha, fetcher),
   chunker: (path, content, sha, cfg) =>
     chunkSourceFile(path, content, sha, cfg),
   embedder: (texts) => generateVoyageEmbeddings(texts),
@@ -126,7 +138,9 @@ export async function processIngestionJob(
   jobData: IngestionJob,
   deps: IngestionWorkerDependencies = defaultWorkerDependencies,
 ): Promise<void> {
-  const processingToken = randomUUID();
+  // The enqueue-time token is reused across retries of this attempt. Legacy
+  // jobs that lack it still get a per-execution token.
+  const processingToken = jobData.processingToken ?? randomUUID();
   const branchIndex = await deps.prisma.branchIndex.findUnique({
     where: { id: jobData.branchIndexId },
     include: { repository: true },
@@ -172,11 +186,21 @@ export async function processIngestionJob(
   }
 
   try {
+    // A private job carries only the server-authorized installation ID. The
+    // numeric repository ID comes from persisted metadata, never the payload.
+    const githubFetch = jobData.githubInstallationId
+      ? (deps.createInstallationFetcher ?? createInstallationFetch)({
+          installationId: jobData.githubInstallationId,
+          repositoryId: branchIndex.repository.githubRepoId,
+        })
+      : undefined;
+
     // Resolve branch to specific commit SHA
     const commitSha = await deps.resolveCommit(
       branchIndex.repository.owner,
       branchIndex.repository.name,
       branchIndex.branchName,
+      githubFetch,
     );
 
     // Retrieve and validate complete file tree and limits
@@ -185,6 +209,7 @@ export async function processIngestionJob(
       branchIndex.repository.name,
       commitSha,
       ingestionLimits,
+      githubFetch,
     );
     if (!deps.chunkStore.stageRepositoryFilePaths) {
       throw new Error("Repository structure staging is not configured.");
@@ -220,6 +245,7 @@ export async function processIngestionJob(
         branchIndex.repository.owner,
         branchIndex.repository.name,
         file.sha,
+        githubFetch,
       );
 
       const chunks = await deps.chunker(file.path, content, commitSha, {
@@ -357,6 +383,29 @@ export async function processIngestionJob(
     const errorMsg =
       error instanceof Error ? error.message : "Unknown ingestion failure";
 
+    // Revocation, suspension and removed repository access are terminal for
+    // this attempt. Fail it under the same attempt/processing-token guard used
+    // by chunk staging so staged data is removed without touching a live index.
+    if (isPermanentGitHubAuthorizationError(error)) {
+      try {
+        await deps.chunkStore.failIngestion?.(
+          branchIndex.id,
+          jobData.attempt,
+          processingToken,
+          errorMsg,
+        );
+      } catch (cleanupError) {
+        if (cleanupError instanceof IngestionOwnershipLostError) {
+          return;
+        }
+        console.error(
+          `Failed to clean up after authorization loss for branch ${branchIndex.id}:`,
+          cleanupError,
+        );
+      }
+      throw error;
+    }
+
     try {
       if (!deps.enqueueBatchEmbeddings && deps.chunkStore.deleteBranchChunks) {
         await deps.chunkStore.deleteBranchChunks(
@@ -380,12 +429,59 @@ export async function processIngestionJob(
   }
 }
 
+/**
+ * Maps a processing failure to the error BullMQ should see. Authorization
+ * loss is non-retryable; every other failure keeps the configured backoff.
+ */
+export function workerFailureError(error: unknown): Error {
+  if (isPermanentGitHubAuthorizationError(error)) {
+    return new UnrecoverableError(
+      error instanceof Error
+        ? error.message
+        : "GitHub authorization was permanently lost.",
+    );
+  }
+  return error instanceof Error
+    ? error
+    : new Error("Unknown repository ingestion failure.");
+}
+
 export async function handleIngestionJobFailure(
-  job: Pick<Job<IngestionJob>, "data" | "getState">,
+  job: Pick<Job<IngestionJob>, "data" | "getState"> &
+    Partial<Pick<Job<IngestionJob>, "attemptsMade" | "opts">>,
   error: Error,
   db: IngestionWorkerDependencies["prisma"] = defaultPrisma,
+  chunkStore: CodeChunkStore = prismaCodeChunkStore,
 ): Promise<void> {
   if ((await job.getState()) !== "failed") {
+    return;
+  }
+
+  // BullMQ emits `failed` for every failed attempt. Only a terminal failure
+  // may mark the branch failed and remove its staged data; intermediate
+  // failures leave ownership intact for the next retry.
+  const attemptsMade = job.attemptsMade ?? 1;
+  const configuredAttempts = job.opts?.attempts ?? 1;
+  if (attemptsMade < configuredAttempts) {
+    return;
+  }
+
+  const failureMessage =
+    error.message.trim() || "Repository ingestion failed after all retries.";
+
+  if (job.data.processingToken && chunkStore.failIngestion) {
+    const transitioned = await chunkStore.failIngestion(
+      job.data.branchIndexId,
+      job.data.attempt,
+      job.data.processingToken,
+      failureMessage,
+    );
+    if (!transitioned) {
+      console.info("Ignoring stale terminal ingestion failure", {
+        branchIndexId: job.data.branchIndexId,
+        attempt: job.data.attempt,
+      });
+    }
     return;
   }
 
@@ -397,7 +493,7 @@ export async function handleIngestionJobFailure(
     },
     data: {
       status: "failed",
-      lastError: error.message.slice(0, 4000),
+      lastError: failureMessage.slice(0, 4000),
       processingToken: null,
     },
   });
@@ -427,7 +523,14 @@ export function startIngestionWorker(
       console.log(
         `Worker starting job for repoId: ${job.data.repositoryId}, branchId: ${job.data.branchIndexId}`,
       );
-      await processIngestionJob(job.data, deps);
+      try {
+        await processIngestionJob(job.data, deps);
+      } catch (error) {
+        // Revocation, suspension and removed access will never recover on a
+        // retry. Preserve the message for failure reporting but stop BullMQ
+        // from retrying a job that cannot succeed.
+        throw workerFailureError(error);
+      }
     },
     {
       connection: createRedisConnection({
@@ -446,7 +549,12 @@ export function startIngestionWorker(
       err.message,
     );
     if (job) {
-      void handleIngestionJobFailure(job, err, deps.prisma).catch(
+      void handleIngestionJobFailure(
+        job,
+        err,
+        deps.prisma,
+        deps.chunkStore,
+      ).catch(
         (failureError: unknown) => {
           console.error("Could not record terminal ingestion failure", {
             branchIndexId: job.data.branchIndexId,

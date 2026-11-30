@@ -108,11 +108,12 @@ test("generateVoyageEmbeddings returns empty array for empty inputs", async () =
 });
 
 test("generateVoyageEmbeddings generates embeddings and validates 1024 dimensions", async () => {
+  let embeddingIndex = 0;
   const fakeClient = {
     async embed(req: { input: string[] }) {
       return {
         data: req.input.map((_, idx) => ({
-          embedding: vectorForIndex(idx),
+          embedding: vectorForIndex(embeddingIndex++),
           index: idx,
         })),
       };
@@ -157,10 +158,7 @@ test("generateVoyageEmbeddings preserves input order across token-aware batches"
     maxBatchSize: 10,
   });
 
-  assert.deepEqual(receivedBatches, [
-    [inputs[0], inputs[1]],
-    [inputs[2]],
-  ]);
+  assert.deepEqual(receivedBatches, [[inputs[0], inputs[1]], [inputs[2]]]);
   assert.equal(results.length, 3);
   assert.equal(results[0][0], 10);
   assert.equal(results[1][0], 11);
@@ -171,7 +169,10 @@ test("generateVoyageEmbeddings acquires capacity before every API attempt includ
   const acquisitions: number[] = [];
   let callCount = 0;
   const fakeClient = {
-    async embed(req: { input: string[] }, requestOptions?: { maxRetries?: number }) {
+    async embed(
+      req: { input: string[] },
+      requestOptions?: { maxRetries?: number },
+    ) {
       assert.equal(requestOptions?.maxRetries, 0);
       callCount += 1;
       if (callCount < 3) {

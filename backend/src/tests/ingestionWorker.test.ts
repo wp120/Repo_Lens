@@ -1,8 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { UnrecoverableError } from "bullmq";
 import {
   handleIngestionJobFailure,
   processIngestionJob,
+  workerFailureError,
   type IngestionWorkerDependencies,
 } from "../jobs/ingestionWorker.js";
 import type { IngestionJob } from "../jobs/ingestionQueue.js";
@@ -11,7 +13,9 @@ import type {
   StorableCodeChunk,
 } from "../services/codeChunkStore.js";
 import { IngestionOwnershipLostError } from "../services/codeChunkStore.js";
+import { GitHubRepositoryError } from "../services/githubRepository.js";
 import { VoyageRateLimitTimeoutError } from "../services/voyageRateLimiter.js";
+import { ingestionRetryOptions } from "../jobs/ingestionQueue.js";
 
 interface FakeBranchIndex {
   id: string;
@@ -27,6 +31,7 @@ interface FakeBranchIndex {
   repository: {
     owner: string;
     name: string;
+    githubRepoId?: bigint;
   };
 }
 
@@ -146,6 +151,13 @@ class FakeChunkStore implements CodeChunkStore {
   savedChunks: StorableCodeChunk[] = [];
   deletedForBranch: string[] = [];
   finalizedCommits: string[] = [];
+  failedIngestions: Array<{
+    branchIndexId: string;
+    ingestionAttempt: number;
+    processingToken: string;
+    error: string;
+    removedChunks: number;
+  }> = [];
 
   constructor(private readonly prisma: FakePrismaWorker) {}
 
@@ -222,6 +234,33 @@ class FakeChunkStore implements CodeChunkStore {
     this.prisma.branch.processingToken = null;
     this.publishRepositoryFilePaths(commitSha);
     this.prisma.statusHistory.push("ready");
+    return true;
+  }
+
+  async failIngestion(
+    branchIndexId: string,
+    ingestionAttempt: number,
+    processingToken: string,
+    error: string,
+  ): Promise<boolean> {
+    this.assertOwner(branchIndexId, ingestionAttempt, processingToken);
+    const branch = this.prisma.branch!;
+    branch.status = "failed";
+    branch.lastError = error;
+    branch.processingToken = null;
+    branch.pendingRepositoryFilePaths = null;
+    const before = this.savedChunks.length;
+    // Only inactive chunks from the failed attempt may be removed. Published
+    // chunks stay active so retrieval keeps serving the previous index.
+    this.savedChunks = this.savedChunks.filter((chunk) => chunk.isActive);
+    this.failedIngestions.push({
+      branchIndexId,
+      ingestionAttempt,
+      processingToken,
+      error,
+      removedChunks: before - this.savedChunks.length,
+    });
+    this.prisma.statusHistory.push("failed");
     return true;
   }
 
@@ -929,4 +968,261 @@ test("processIngestionJob preserves retry state when embedding rate-limit wait t
   assert.ok(prisma.branch.processingToken);
   assert.deepEqual(prisma.statusHistory, ["ingesting"]);
   assert.ok(chunkStore.deletedForBranch.includes("branch-1"));
+});
+
+test("private jobs pass one installation fetcher to every GitHub call", async () => {
+  const prisma = new FakePrismaWorker();
+  prisma.branch = {
+    id: "branch-1",
+    repositoryId: "repo-1",
+    branchName: "main",
+    status: "queued",
+    ingestionAttempt: 1,
+    lastError: null,
+    processingToken: null,
+    repository: {
+      owner: "sample-owner",
+      name: "sample-repo",
+      githubRepoId: 456n,
+    },
+  };
+  const chunkStore = new FakeChunkStore(prisma);
+  const deps = createTestDependencies({ prisma, chunkStore });
+  const sentinel = (async () => new Response("{}")) as typeof fetch;
+  let context: unknown;
+  deps.createInstallationFetcher = (value) => {
+    context = value;
+    return sentinel;
+  };
+  const seenFetchers: Array<typeof fetch | undefined> = [];
+  deps.resolveCommit = async (_owner, _repo, _branch, fetcher) => {
+    seenFetchers.push(fetcher);
+    return "a".repeat(40);
+  };
+  deps.fetchTree = async (_owner, _repo, _sha, _limits, fetcher) => {
+    seenFetchers.push(fetcher);
+    return { indexableFiles: [], repositoryFilePaths: [] };
+  };
+  deps.fetchContent = async (_owner, _repo, _sha, fetcher) => {
+    seenFetchers.push(fetcher);
+    return "";
+  };
+
+  const privateJob: IngestionJob = {
+    ...jobData,
+    githubInstallationId: "101",
+    processingToken: "33333333-3333-4333-8333-333333333333",
+  };
+  await processIngestionJob(privateJob, deps);
+
+  assert.deepEqual(context, {
+    installationId: "101",
+    repositoryId: 456n,
+  });
+  assert.ok(seenFetchers.every((fetcher) => fetcher === sentinel));
+  assert.equal(seenFetchers.length, 2, "branch and tree use installation auth");
+
+  const serialized = JSON.stringify(privateJob);
+  for (const secretPrefix of ["ghs_", "eyJ", "-----BEGIN"]) {
+    assert.equal(serialized.includes(secretPrefix), false);
+  }
+});
+
+test("public jobs keep the plain fetch path and never call the token service", async () => {
+  const prisma = new FakePrismaWorker();
+  prisma.branch = {
+    id: "branch-1",
+    repositoryId: "repo-1",
+    branchName: "main",
+    status: "queued",
+    ingestionAttempt: 1,
+    lastError: null,
+    processingToken: null,
+    repository: { owner: "sample-owner", name: "sample-repo" },
+  };
+  const chunkStore = new FakeChunkStore(prisma);
+  const deps = createTestDependencies({ prisma, chunkStore });
+  deps.createInstallationFetcher = () => {
+    throw new Error("Public jobs must not request installation tokens.");
+  };
+  const seenFetchers: Array<typeof fetch | undefined> = [];
+  deps.resolveCommit = async (_owner, _repo, _branch, fetcher) => {
+    seenFetchers.push(fetcher);
+    return "a".repeat(40);
+  };
+  deps.fetchTree = async (_owner, _repo, _sha, _limits, fetcher) => {
+    seenFetchers.push(fetcher);
+    return { indexableFiles: [], repositoryFilePaths: [] };
+  };
+
+  await processIngestionJob(jobData, deps);
+
+  assert.deepEqual(seenFetchers, [undefined, undefined]);
+  assert.equal(prisma.branch.status, "ready");
+});
+
+test("permanent authorization loss cleans staged chunks and preserves the published index", async () => {
+  const prisma = new FakePrismaWorker();
+  prisma.branch = {
+    id: "branch-1",
+    repositoryId: "repo-1",
+    branchName: "main",
+    status: "queued",
+    ingestionAttempt: 1,
+    lastError: null,
+    processingToken: null,
+    repositoryFilePaths: ["previous/snapshot.ts"],
+    publishedCommitSha: "old-commit",
+    repository: {
+      owner: "sample-owner",
+      name: "sample-repo",
+      githubRepoId: 456n,
+    },
+  };
+  const chunkStore = new FakeChunkStore(prisma);
+  chunkStore.savedChunks = [
+    {
+      id: "active-1",
+      branchIndexId: "branch-1",
+      filePath: "previous/snapshot.ts",
+      content: "published",
+      startLine: 1,
+      endLine: 1,
+      language: "typescript",
+      symbolName: "published",
+      commitSha: "old-commit",
+      embedding: [],
+      isActive: true,
+      embeddingStatus: "completed",
+    },
+    {
+      id: "staged-1",
+      branchIndexId: "branch-1",
+      filePath: "new.ts",
+      content: "staged",
+      startLine: 1,
+      endLine: 1,
+      language: "typescript",
+      symbolName: "staged",
+      commitSha: "a".repeat(40),
+      embedding: [],
+      isActive: false,
+      embeddingStatus: "pending",
+    },
+  ];
+  const deps = createTestDependencies({ prisma, chunkStore });
+  const denied = new GitHubRepositoryError(
+    "The RepoLens GitHub App installation was rejected by GitHub.",
+    401,
+    "installation_access_denied",
+  );
+  deps.resolveCommit = async () => {
+    throw denied;
+  };
+
+  const processingToken = "44444444-4444-4444-8444-444444444444";
+  await assert.rejects(
+    processIngestionJob(
+      { ...jobData, githubInstallationId: "101", processingToken },
+      deps,
+    ),
+    (error: unknown) => error === denied,
+  );
+
+  assert.equal(chunkStore.failedIngestions.length, 1);
+  assert.deepEqual(chunkStore.failedIngestions[0], {
+    branchIndexId: "branch-1",
+    ingestionAttempt: 1,
+    processingToken,
+    error: denied.message,
+    removedChunks: 1,
+  });
+  assert.equal(prisma.branch.status, "failed");
+  assert.equal(prisma.branch.lastError, denied.message);
+  assert.equal(prisma.branch.processingToken, null);
+  assert.equal(prisma.branch.pendingRepositoryFilePaths, null);
+  assert.deepEqual(prisma.branch.repositoryFilePaths, [
+    "previous/snapshot.ts",
+  ]);
+  assert.deepEqual(
+    chunkStore.savedChunks.map((chunk) => chunk.id),
+    ["active-1"],
+  );
+  assert.ok(workerFailureError(denied) instanceof UnrecoverableError);
+});
+
+test("intermediate temporary failures keep staged data; terminal failures clean it", async () => {
+  const processingToken = "55555555-5555-4555-8555-555555555555";
+  const branchWithStaging = (): FakePrismaWorker => {
+    const prisma = new FakePrismaWorker();
+    prisma.branch = {
+      id: "branch-1",
+      repositoryId: "repo-1",
+      branchName: "main",
+      status: "ingesting",
+      ingestionAttempt: 1,
+      lastError: null,
+      processingToken,
+      pendingRepositoryFilePaths: ["staged.ts"],
+      repository: { owner: "sample-owner", name: "sample-repo" },
+    };
+    return prisma;
+  };
+  const chunkStoreWithStaging = (prisma: FakePrismaWorker): FakeChunkStore => {
+    const store = new FakeChunkStore(prisma);
+    store.savedChunks = [
+      {
+        id: "staged-1",
+        branchIndexId: "branch-1",
+        filePath: "staged.ts",
+        content: "staged",
+        startLine: 1,
+        endLine: 1,
+        language: "typescript",
+        symbolName: "staged",
+        commitSha: "a".repeat(40),
+        embedding: [],
+        isActive: false,
+        embeddingStatus: "pending",
+      },
+    ];
+    return store;
+  };
+
+  const intermediatePrisma = branchWithStaging();
+  const intermediateStore = chunkStoreWithStaging(intermediatePrisma);
+  await handleIngestionJobFailure(
+    {
+      data: { ...jobData, processingToken },
+      attemptsMade: 1,
+      opts: { attempts: ingestionRetryOptions.attempts } as never,
+      getState: async () => "failed",
+    },
+    new Error("temporary network failure"),
+    intermediatePrisma as unknown as IngestionWorkerDependencies["prisma"],
+    intermediateStore,
+  );
+  assert.equal(intermediateStore.failedIngestions.length, 0);
+  assert.equal(intermediatePrisma.branch!.status, "ingesting");
+  assert.deepEqual(intermediatePrisma.branch!.pendingRepositoryFilePaths, [
+    "staged.ts",
+  ]);
+
+  const terminalPrisma = branchWithStaging();
+  const terminalStore = chunkStoreWithStaging(terminalPrisma);
+  await handleIngestionJobFailure(
+    {
+      data: { ...jobData, processingToken },
+      attemptsMade: ingestionRetryOptions.attempts,
+      opts: { attempts: ingestionRetryOptions.attempts } as never,
+      getState: async () => "failed",
+    },
+    new Error("temporary network failure"),
+    terminalPrisma as unknown as IngestionWorkerDependencies["prisma"],
+    terminalStore,
+  );
+  assert.equal(terminalStore.failedIngestions.length, 1);
+  assert.equal(terminalPrisma.branch!.status, "failed");
+  assert.equal(terminalPrisma.branch!.lastError, "temporary network failure");
+  assert.deepEqual(terminalStore.savedChunks, []);
 });
