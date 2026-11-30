@@ -19,7 +19,8 @@ export class VoyageEmbeddingError extends Error {
   }
 }
 
-export const VOYAGE_MODEL = "voyage-code-4";
+export const VOYAGE_MODEL =
+  process.env.AI_EMBEDDING_MODEL?.trim() || "voyage-code-4";
 export const VOYAGE_DIMENSIONS = 1024;
 export const VOYAGE_DEFAULT_BATCH_SIZE = 100;
 export const VOYAGE_MAX_RETRIES = 3;
