@@ -1,10 +1,15 @@
+import { randomUUID } from "node:crypto";
 import { ingestionLimits } from "../config/ingestionLimits.js";
 import { prisma } from "../database/prisma.js";
 import { enqueueIngestion, type IngestionJob } from "../jobs/ingestionQueue.js";
+import { createInstallationFetch } from "./githubInstallationFetch.js";
+import type { GitHubRepositoryMetadata } from "./githubRepository.js";
 import {
-  resolveGitHubRepository,
-  type GitHubRepositoryMetadata,
-} from "./githubRepository.js";
+  normalizeRepositoryResolution,
+  resolveRepositoryForUser,
+  type RepositoryAuthorization,
+  type RepositoryResolution,
+} from "./repositoryResolution.js";
 import {
   checkGitHubIngestionLimits,
   type GitHubIngestionLimits,
@@ -56,15 +61,20 @@ export type InitiateIngestionOutcome = {
   repositoryId: string;
   branchIndexId: string;
   status: "ready" | "indexing";
+  authorization: RepositoryAuthorization | null;
 };
 
 export interface IngestionDependencies {
   store: IngestionStore;
   queue: (job: IngestionJob) => Promise<void>;
-  resolve: (url: string) => Promise<GitHubRepositoryMetadata>;
+  resolve: (
+    url: string,
+    userId: string,
+  ) => Promise<GitHubRepositoryMetadata | RepositoryResolution>;
   checkLimits: (
     repository: GitHubRepositoryMetadata,
     limits: GitHubIngestionLimits,
+    authorization: RepositoryAuthorization | null,
   ) => Promise<void>;
   lifetimeLimit: number;
 }
@@ -74,7 +84,9 @@ export async function initiateRepositoryIngestion(
   userId: string,
   dependencies: IngestionDependencies = defaultDependencies,
 ): Promise<InitiateIngestionOutcome> {
-  const repository = await dependencies.resolve(url);
+  const { repository, authorization } = normalizeRepositoryResolution(
+    await dependencies.resolve(url, userId),
+  );
   const existing = await dependencies.store.findBranchIndex(
     repository.githubRepoId,
     repository.branchName,
@@ -82,7 +94,7 @@ export async function initiateRepositoryIngestion(
 
   if (existing && isAvailableStatus(existing.status)) {
     await dependencies.store.attachUser(userId, existing.id);
-    return toAttachedOutcome(repository, existing);
+    return toAttachedOutcome(repository, existing, authorization);
   }
   if (existing && existing.status !== "failed") {
     throw new RepositoryIngestionError(
@@ -91,14 +103,14 @@ export async function initiateRepositoryIngestion(
     );
   }
 
-  await dependencies.checkLimits(repository, ingestionLimits);
+  await dependencies.checkLimits(repository, ingestionLimits, authorization);
   const result = await dependencies.store.acceptIngestion(
     userId,
     repository,
     dependencies.lifetimeLimit,
   );
   if (result.state === "available") {
-    return toAttachedOutcome(repository, result.branch);
+    return toAttachedOutcome(repository, result.branch, authorization);
   }
 
   try {
@@ -107,6 +119,9 @@ export async function initiateRepositoryIngestion(
       repositoryId: result.branch.repositoryId,
       branchName: result.branch.branchName,
       attempt: result.branch.attempt,
+      // Installation ID only. Access tokens are never placed in queue payloads.
+      githubInstallationId: authorization?.installationId,
+      processingToken: randomUUID(),
     });
   } catch (error) {
     const detail =
@@ -138,7 +153,7 @@ export async function initiateRepositoryIngestion(
     );
   }
 
-  return toAttachedOutcome(repository, result.branch);
+  return toAttachedOutcome(repository, result.branch, authorization);
 }
 
 const prismaIngestionStore: IngestionStore = {
@@ -339,13 +354,19 @@ const prismaIngestionStore: IngestionStore = {
 const defaultDependencies: IngestionDependencies = {
   store: prismaIngestionStore,
   queue: enqueueIngestion,
-  resolve: resolveGitHubRepository,
-  checkLimits: (repository, limits) =>
+  resolve: resolveRepositoryForUser,
+  checkLimits: (repository, limits, authorization) =>
     checkGitHubIngestionLimits(
       repository.owner,
       repository.name,
       repository.branchName,
       limits,
+      authorization
+        ? createInstallationFetch({
+            installationId: authorization.installationId,
+            repositoryId: repository.githubRepoId,
+          })
+        : undefined,
     ),
   lifetimeLimit: ingestionLimits.lifetimeIngestionsPerUser,
 };
@@ -385,6 +406,7 @@ function toIngestionBranch(branch: {
 function toAttachedOutcome(
   repository: GitHubRepositoryMetadata,
   branch: IngestionBranch,
+  authorization: RepositoryAuthorization | null,
 ): InitiateIngestionOutcome {
   return {
     state: "attached",
@@ -392,5 +414,6 @@ function toAttachedOutcome(
     repositoryId: branch.repositoryId,
     branchIndexId: branch.id,
     status: branch.status === "ready" ? "ready" : "indexing",
+    authorization,
   };
 }

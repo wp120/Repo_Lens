@@ -102,6 +102,11 @@ export interface InstallationSaveInput {
 
 export interface GithubAppInstallationStore {
   save(input: InstallationSaveInput): Promise<GithubAppInstallationRow>;
+  /** Installations owned by this RepoLens user AND this GitHub connection. */
+  findByUserAndConnection(
+    userId: string,
+    githubConnectionId: string,
+  ): Promise<GithubAppInstallationRow[]>;
 }
 
 function toRow(record: {
@@ -145,6 +150,14 @@ function toRow(record: {
 }
 
 export const prismaGithubAppInstallationStore: GithubAppInstallationStore = {
+  async findByUserAndConnection(userId, githubConnectionId) {
+    const rows = await prisma.githubAppInstallation.findMany({
+      where: { userId, githubConnectionId },
+      orderBy: { createdAt: "asc" },
+    });
+    return rows.map(toRow);
+  },
+
   async save({ userId, connectionId, githubUserId, installation }) {
     const data = {
       userId,

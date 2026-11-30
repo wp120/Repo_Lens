@@ -86,6 +86,32 @@ test("requires confirmation for new and failed branches without writing access",
   }
 });
 
+test("keeps the authorized installation in the resolve outcome without exposing a token", async () => {
+  const store = fakeStore({
+    id: "private-branch",
+    repositoryId: "private-repo-id",
+    status: "ready",
+  });
+  const result = await resolveAndAttachRepository(
+    "https://github.com/owner/private",
+    "authenticated-user",
+    store,
+    async () => ({
+      repository: githubRepository,
+      authorization: { installationId: "987654" },
+    }),
+  );
+
+  assert.equal(result.state, "attached");
+  assert.deepEqual(result.state === "attached" ? result.authorization : null, {
+    installationId: "987654",
+  });
+  const serialized = JSON.stringify(result, (_key, value) =>
+    typeof value === "bigint" ? value.toString() : value,
+  );
+  assert.equal(serialized.includes("token"), false);
+});
+
 test("lists user access grouped by repository with index statuses", async () => {
   const store = fakeStore(null, [
     {

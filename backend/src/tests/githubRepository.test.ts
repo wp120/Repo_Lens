@@ -118,7 +118,7 @@ test("reports private repositories and GitHub API rate limits clearly", async ()
         private: true,
       }),
     ),
-    /Only public GitHub repositories/,
+    /This repository is private/,
   );
 
   await assert.rejects(
@@ -134,7 +134,7 @@ test("reports private repositories and GitHub API rate limits clearly", async ()
       "https://github.com/owner/missing",
       async () => new Response(null, { status: 404 }),
     ),
-    /not found or private/,
+    /not found or is not publicly accessible/,
   );
 });
 

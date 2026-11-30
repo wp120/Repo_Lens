@@ -8,6 +8,9 @@ export interface GitHubAppConfig {
   apiRoot: string;
   apiVersion: string;
   stateTtlSeconds: number;
+  // Optional because the installation flow does not need to sign JWTs.
+  // Token management validates it when an installation token is requested.
+  privateKey?: string;
 }
 
 function positiveInteger(
@@ -53,6 +56,7 @@ export function readGitHubAppConfig(
       "GITHUB_INSTALL_STATE_TTL_SECONDS",
       600,
     ),
+    privateKey: env.GITHUB_APP_PRIVATE_KEY?.trim() || undefined,
   };
 }
 

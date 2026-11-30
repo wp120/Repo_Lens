@@ -78,6 +78,16 @@ class FakeInstallationStore implements GithubAppInstallationStore {
   readonly rows: GithubAppInstallationRow[] = [];
   saveError: Error | null = null;
 
+  async findByUserAndConnection(
+    userId: string,
+    githubConnectionId: string,
+  ): Promise<GithubAppInstallationRow[]> {
+    return this.rows.filter(
+      (row) =>
+        row.userId === userId && row.githubConnectionId === githubConnectionId,
+    );
+  }
+
   async save(input: InstallationSaveInput): Promise<GithubAppInstallationRow> {
     if (this.saveError) throw this.saveError;
     const existing = this.rows.find(

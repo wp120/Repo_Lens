@@ -1,8 +1,11 @@
 import { prisma } from "../database/prisma.js";
+import type { GitHubRepositoryMetadata } from "./githubRepository.js";
 import {
-  resolveGitHubRepository,
-  type GitHubRepositoryMetadata,
-} from "./githubRepository.js";
+  normalizeRepositoryResolution,
+  resolveRepositoryForUser,
+  type RepositoryAuthorization,
+  type RepositoryResolution,
+} from "./repositoryResolution.js";
 
 export interface ExistingBranchIndex {
   id: string;
@@ -51,11 +54,13 @@ export type AddRepositoryOutcome =
       repositoryId: string;
       branchIndexId: string;
       status: "ready" | "indexing";
+      authorization: RepositoryAuthorization | null;
     }
   | {
       state: "confirmation_required";
       repository: GitHubRepositoryMetadata;
       status: "not_indexed" | "failed";
+      authorization: RepositoryAuthorization | null;
     };
 
 export async function resolveAndAttachRepository(
@@ -64,9 +69,14 @@ export async function resolveAndAttachRepository(
   store: RepositoryStore = prismaRepositoryStore,
   resolve: (
     url: string,
-  ) => Promise<GitHubRepositoryMetadata> = resolveGitHubRepository,
+    userId: string,
+  ) => Promise<
+    GitHubRepositoryMetadata | RepositoryResolution
+  > = resolveRepositoryForUser,
 ): Promise<AddRepositoryOutcome> {
-  const repository = await resolve(url);
+  const { repository, authorization } = normalizeRepositoryResolution(
+    await resolve(url, userId),
+  );
   const branchIndex = await store.findBranchIndex(
     repository.githubRepoId,
     repository.branchName,
@@ -76,6 +86,7 @@ export async function resolveAndAttachRepository(
       state: "confirmation_required",
       repository,
       status: "not_indexed",
+      authorization,
     };
   }
 
@@ -84,6 +95,7 @@ export async function resolveAndAttachRepository(
       state: "confirmation_required",
       repository,
       status: "failed",
+      authorization,
     };
   }
 
@@ -94,6 +106,7 @@ export async function resolveAndAttachRepository(
     repositoryId: branchIndex.repositoryId,
     branchIndexId: branchIndex.id,
     status: branchIndex.status === "ready" ? "ready" : "indexing",
+    authorization,
   };
 }
 

@@ -136,7 +136,7 @@ The backend checks repository and file limits before enqueueing the branch. Once
 4. Stores chunks and vectors in PostgreSQL.
 5. Marks the branch `ready`, or `failed` with an error that is visible in the dashboard.
 
-Private repository ingestion is not supported. GitHub account connection is managed from **Settings → GitHub**.
+Private repository URLs can be submitted after GitHub App authorization (see Phase 5 below). GitHub account connection is managed from **Settings → GitHub**.
 
 ## Conversations
 
@@ -180,7 +180,19 @@ Configure these values in the GitHub App dashboard:
 - Local Setup URL: `http://127.0.0.1:3001/api/integrations/github/setup`
 - Production Setup URL: `https://<your-api-domain>/api/integrations/github/setup`
 
-The Setup URL is different from `GITHUB_OAUTH_CALLBACK_URL`. Webhooks remain disabled in this phase, and no installation access tokens are generated or stored.
+The Setup URL is different from `GITHUB_OAUTH_CALLBACK_URL`. Webhooks remain disabled in this phase. Installation access tokens are minted on demand with the App private key, cached in Redis until shortly before GitHub expires them, and are never stored in the database or job payloads.
+
+### Private repository authorization (Phase 5)
+
+Public repository URLs keep the existing unauthenticated resolution path. When GitHub reports that a repository is private or not publicly accessible, the backend authorizes it through the signed-in user's GitHub connection: it reads only that user's App installations, re-checks that each installation is still visible to the user, mints an installation token through the Phase 4 service, requires `Contents: read`, resolves repository metadata with that token, and confirms the repository is in the installation's own repository listing (including installations configured for selected repositories). Suspended, uninstalled and inaccessible installations are skipped, while rate limits and network failures produce a retryable error instead of an authorization failure.
+
+The submission responses and ingestion job carry only the successful installation's ID as authorization context for Phase 6. No access token is written to the database or to a BullMQ payload.
+
+### Private repository ingestion (Phase 6)
+
+Private submissions reuse the same ingestion pipeline. The pre-enqueue limit checks and the BullMQ worker build one installation-aware fetcher from the server-authorized installation ID and the persisted numeric GitHub repository ID. Every GitHub request asks the shared Phase 4 token service for a token, so an expired token is renewed automatically during a long-running ingestion without restarting the job. Tokens are repository-scoped, request only `Contents: read`, are never taken from `GITHUB_TOKEN`, and are never sent to another host or redirect. Public repositories keep the original unauthenticated path.
+
+Revocation, suspension, and removed repository access permanently fail the attempt: staged data is cleaned up under the attempt/processing-token guard while the previously published index stays active, and BullMQ does not retry. Network errors, 5xx responses, and rate limits remain retryable with bounded exponential backoff (`REPOLENS_INGESTION_ATTEMPTS`, `REPOLENS_INGESTION_BACKOFF_MS`). Access tokens and App credentials are never placed in job payloads, the database, or logs.
 
 For production:
 
@@ -243,7 +255,7 @@ The following variables are available in `.env.example`. Provider-specific value
 | `GITHUB_APP_SLUG`                | GitHub App URL slug used to build the installation URL            |
 | `GITHUB_APP_SETUP_URL`           | Setup URL configured in the GitHub App dashboard                  |
 | `GITHUB_INSTALL_STATE_TTL_SECONDS` | Installation state lifetime in seconds (default: 600)           |
-| `GITHUB_APP_PRIVATE_KEY`         | GitHub App private key (reserved for later phases)               |
+| `GITHUB_APP_PRIVATE_KEY`         | RSA private key for App JWTs (`\n` escapes allowed)              |
 | `VOYAGE_API_KEY`                 | Voyage embeddings API key                                        |
 | `AI_PROVIDER`                    | Chat provider, such as the configured OpenAI-compatible provider |
 | `AI_API_KEY`                     | Chat provider API key                                            |
