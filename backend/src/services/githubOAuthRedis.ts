@@ -4,7 +4,16 @@ import { createRedisConnection } from "../config/redis.js";
 
 export type OAuthRedis = Pick<
   Redis,
-  "get" | "set" | "getdel" | "eval" | "quit" | "disconnect" | "on" | "status"
+  | "get"
+  | "set"
+  | "getdel"
+  | "eval"
+  | "keys"
+  | "del"
+  | "quit"
+  | "disconnect"
+  | "on"
+  | "status"
 >;
 
 export interface OAuthStateRecord {

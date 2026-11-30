@@ -31,6 +31,13 @@ import {
   type StorableCodeChunk,
 } from "../services/codeChunkStore.js";
 import type { IngestionJob } from "./ingestionQueue.js";
+import { markInstallationFetch } from "../services/githubApiAuthMarker.js";
+import {
+  assertIngestionAuthorized,
+  isIngestionRevokedError,
+  normalizeInstallationId,
+  recordInstallationRepository,
+} from "../services/githubRevocation.js";
 import {
   enqueueChunkEmbeddings,
   type ChunkEmbeddingJob,
@@ -70,6 +77,16 @@ export interface IngestionWorkerDependencies {
     config?: ChunkerConfig,
   ) => Promise<CodeChunk[]>;
   embedder: (texts: string[]) => Promise<number[][]>;
+  /** Phase 7 revocation checkpoints; no-op for public jobs. */
+  assertAuthorized?: (context: {
+    installationId: bigint | number | string;
+    githubRepoId: bigint;
+    branchIndexId: string;
+  }) => Promise<void>;
+  recordInstallation?: (
+    installationId: bigint | number | string,
+    githubRepoId: bigint,
+  ) => Promise<void>;
 }
 
 export async function resolveBranchCommit(
@@ -132,6 +149,9 @@ export const defaultWorkerDependencies: IngestionWorkerDependencies = {
   chunker: (path, content, sha, cfg) =>
     chunkSourceFile(path, content, sha, cfg),
   embedder: (texts) => generateVoyageEmbeddings(texts),
+  assertAuthorized: (context) => assertIngestionAuthorized(context),
+  recordInstallation: (installationId, githubRepoId) =>
+    recordInstallationRepository(installationId, githubRepoId),
 };
 
 export async function processIngestionJob(
@@ -188,12 +208,46 @@ export async function processIngestionJob(
   try {
     // A private job carries only the server-authorized installation ID. The
     // numeric repository ID comes from persisted metadata, never the payload.
-    const githubFetch = jobData.githubInstallationId
-      ? (deps.createInstallationFetcher ?? createInstallationFetch)({
-          installationId: jobData.githubInstallationId,
-          repositoryId: branchIndex.repository.githubRepoId,
-        })
-      : undefined;
+    const installationId = jobData.githubInstallationId
+      ? normalizeInstallationId(jobData.githubInstallationId)
+      : null;
+    const authorizationContext = installationId
+      ? {
+          installationId,
+          githubRepoId: branchIndex.repository.githubRepoId,
+          branchIndexId: branchIndex.id,
+        }
+      : null;
+
+    const assertStillAuthorized = async (): Promise<void> => {
+      if (authorizationContext && deps.assertAuthorized) {
+        await deps.assertAuthorized(authorizationContext);
+      }
+    };
+
+    let githubFetch: typeof fetch | undefined;
+    if (installationId !== null && authorizationContext) {
+      if (deps.recordInstallation) {
+        await deps.recordInstallation(
+          installationId,
+          branchIndex.repository.githubRepoId,
+        );
+      }
+      // Check before creating the fetcher and before every authenticated
+      // request. The wrapper keeps the installation marker so credentials are
+      // never replaced by GITHUB_TOKEN in the shared JSON helper.
+      await assertStillAuthorized();
+      const baseFetch = (
+        deps.createInstallationFetcher ?? createInstallationFetch
+      )({
+        installationId: jobData.githubInstallationId!,
+        repositoryId: branchIndex.repository.githubRepoId,
+      });
+      // Keep the fetcher identity stable; checkpoints are taken before each
+      // authenticated operation below, and the marker prevents GITHUB_TOKEN
+      // fallback inside the shared JSON helper.
+      githubFetch = markInstallationFetch(baseFetch);
+    }
 
     // Resolve branch to specific commit SHA
     const commitSha = await deps.resolveCommit(
@@ -204,6 +258,7 @@ export async function processIngestionJob(
     );
 
     // Retrieve and validate complete file tree and limits
+    await assertStillAuthorized();
     const inventory = await deps.fetchTree(
       branchIndex.repository.owner,
       branchIndex.repository.name,
@@ -214,6 +269,7 @@ export async function processIngestionJob(
     if (!deps.chunkStore.stageRepositoryFilePaths) {
       throw new Error("Repository structure staging is not configured.");
     }
+    await assertStillAuthorized();
     await deps.chunkStore.stageRepositoryFilePaths(
       branchIndex.id,
       jobData.attempt,
@@ -241,6 +297,7 @@ export async function processIngestionJob(
         );
       }
 
+      await assertStillAuthorized();
       const content = await deps.fetchContent(
         branchIndex.repository.owner,
         branchIndex.repository.name,
@@ -266,6 +323,7 @@ export async function processIngestionJob(
       }
     }
 
+    await assertStillAuthorized();
     if (deps.enqueueBatchEmbeddings) {
       for (const chunk of allChunks) {
         chunk.id ??= stagedChunkId(branchIndex.id, jobData.attempt, chunk);
@@ -315,6 +373,7 @@ export async function processIngestionJob(
           });
 
           await deps.enqueueBatchEmbeddings({
+            githubInstallationId: jobData.githubInstallationId,
             branchIndexId: branchIndex.id,
             ingestionAttempt: jobData.attempt,
             processingToken,
@@ -348,6 +407,7 @@ export async function processIngestionJob(
     }
 
     // Store chunks and embeddings atomically
+    await assertStillAuthorized();
     if (!deps.chunkStore.saveChunks) {
       throw new Error("Chunk persistence is not configured.");
     }
@@ -386,7 +446,10 @@ export async function processIngestionJob(
     // Revocation, suspension and removed repository access are terminal for
     // this attempt. Fail it under the same attempt/processing-token guard used
     // by chunk staging so staged data is removed without touching a live index.
-    if (isPermanentGitHubAuthorizationError(error)) {
+    if (
+      isPermanentGitHubAuthorizationError(error) ||
+      isIngestionRevokedError(error)
+    ) {
       try {
         await deps.chunkStore.failIngestion?.(
           branchIndex.id,
@@ -434,7 +497,10 @@ export async function processIngestionJob(
  * loss is non-retryable; every other failure keeps the configured backoff.
  */
 export function workerFailureError(error: unknown): Error {
-  if (isPermanentGitHubAuthorizationError(error)) {
+  if (
+    isPermanentGitHubAuthorizationError(error) ||
+    isIngestionRevokedError(error)
+  ) {
     return new UnrecoverableError(
       error instanceof Error
         ? error.message
@@ -554,18 +620,16 @@ export function startIngestionWorker(
         err,
         deps.prisma,
         deps.chunkStore,
-      ).catch(
-        (failureError: unknown) => {
-          console.error("Could not record terminal ingestion failure", {
-            branchIndexId: job.data.branchIndexId,
-            attempt: job.data.attempt,
-            error:
-              failureError instanceof Error
-                ? failureError.message
-                : "Unknown database error",
-          });
-        },
-      );
+      ).catch((failureError: unknown) => {
+        console.error("Could not record terminal ingestion failure", {
+          branchIndexId: job.data.branchIndexId,
+          attempt: job.data.attempt,
+          error:
+            failureError instanceof Error
+              ? failureError.message
+              : "Unknown database error",
+        });
+      });
     }
   });
 

@@ -1,4 +1,4 @@
-import { Worker, type Job } from "bullmq";
+import { UnrecoverableError, Worker, type Job } from "bullmq";
 import { randomUUID } from "node:crypto";
 import { createRedisConnection } from "../config/redis.js";
 import { prisma as defaultPrisma } from "../database/prisma.js";
@@ -11,24 +11,39 @@ import {
   type CodeChunkStore,
 } from "../services/codeChunkStore.js";
 import { generateVoyageEmbeddings } from "../services/voyageEmbedding.js";
+import {
+  assertIngestionAuthorized,
+  isIngestionRevokedError,
+} from "../services/githubRevocation.js";
 import type { ChunkEmbeddingJob } from "./chunkEmbeddingQueue.js";
 
 export interface ChunkEmbeddingWorkerDependencies {
   prisma: typeof defaultPrisma;
   chunkStore: CodeChunkStore;
-  fetchChunkBatch: (branchIndexId: string, chunkIds: string[]) => Promise<CodeChunkRecord[]>;
+  fetchChunkBatch: (
+    branchIndexId: string,
+    chunkIds: string[],
+  ) => Promise<CodeChunkRecord[]>;
   embedder: (texts: string[]) => Promise<number[][]>;
+  /** Phase 7: prevents a staged batch from embedding or publishing after revocation. */
+  assertAuthorized?: (context: {
+    installationId: bigint | number | string;
+    githubRepoId: bigint;
+    branchIndexId: string;
+  }) => Promise<void>;
 }
 
-export const defaultChunkEmbeddingDependencies: ChunkEmbeddingWorkerDependencies = {
-  prisma: defaultPrisma,
-  chunkStore: prismaCodeChunkStore,
-  fetchChunkBatch: async (branchIndexId, chunkIds) =>
-    (await defaultPrisma.codeChunk.findMany({
-      where: { branchIndexId, id: { in: chunkIds } },
-    })) as unknown as CodeChunkRecord[],
-  embedder: (texts) => generateVoyageEmbeddings(texts),
-};
+export const defaultChunkEmbeddingDependencies: ChunkEmbeddingWorkerDependencies =
+  {
+    prisma: defaultPrisma,
+    chunkStore: prismaCodeChunkStore,
+    fetchChunkBatch: async (branchIndexId, chunkIds) =>
+      (await defaultPrisma.codeChunk.findMany({
+        where: { branchIndexId, id: { in: chunkIds } },
+      })) as unknown as CodeChunkRecord[],
+    embedder: (texts) => generateVoyageEmbeddings(texts),
+    assertAuthorized: (context) => assertIngestionAuthorized(context),
+  };
 
 export async function handleChunkEmbeddingJobFailure(
   job: Pick<
@@ -62,11 +77,14 @@ export async function handleChunkEmbeddingJobFailure(
       ingestionAttempt: job.data.ingestionAttempt,
     });
   } else {
-    console.error("Marked branch ingestion failed after terminal batch failure", {
-      branchIndexId: job.data.branchIndexId,
-      ingestionAttempt: job.data.ingestionAttempt,
-      error: failureMessage,
-    });
+    console.error(
+      "Marked branch ingestion failed after terminal batch failure",
+      {
+        branchIndexId: job.data.branchIndexId,
+        ingestionAttempt: job.data.ingestionAttempt,
+        error: failureMessage,
+      },
+    );
   }
   return transitioned;
 }
@@ -85,10 +103,14 @@ export async function processChunkEmbeddingJob(
 
   const branchIndex = await deps.prisma.branchIndex.findUnique({
     where: { id: jobData.branchIndexId },
+    include: { repository: true },
   });
 
   if (!branchIndex) {
-    console.warn("Skipping chunk batch: branch index was not found", logContext);
+    console.warn(
+      "Skipping chunk batch: branch index was not found",
+      logContext,
+    );
     return;
   }
 
@@ -105,16 +127,48 @@ export async function processChunkEmbeddingJob(
     return;
   }
 
+  const assertStillAuthorized = async (): Promise<void> => {
+    if (jobData.githubInstallationId && deps.assertAuthorized) {
+      await deps.assertAuthorized({
+        installationId: jobData.githubInstallationId,
+        githubRepoId: branchIndex.repository.githubRepoId,
+        branchIndexId: jobData.branchIndexId,
+      });
+    }
+  };
+  if (branchIndex.status === "revoked") {
+    console.info("Skipping chunk batch for revoked branch", logContext);
+    return;
+  }
+  try {
+    await assertStillAuthorized();
+  } catch (error) {
+    if (isIngestionRevokedError(error)) {
+      // Terminal: do not leave retryable staged chunks behind.
+      await deps.chunkStore.failIngestion?.(
+        jobData.branchIndexId,
+        jobData.ingestionAttempt,
+        jobData.processingToken,
+        error instanceof Error
+          ? error.message
+          : "GitHub authorization was revoked.",
+      );
+    }
+    throw error;
+  }
+
   if (!deps.chunkStore.claimBatchChunks) {
     throw new Error("Batch chunk claiming is not configured.");
   }
   if (!deps.chunkStore.finalizeIngestion) {
     throw new Error("Ingestion finalization is not configured.");
   }
-  const finalizeIngestion =
-    deps.chunkStore.finalizeIngestion.bind(deps.chunkStore);
+  const finalizeIngestion = deps.chunkStore.finalizeIngestion.bind(
+    deps.chunkStore,
+  );
 
   const finalizeIfComplete = async (): Promise<boolean> => {
+    await assertStillAuthorized();
     const finalized = await finalizeIngestion(
       jobData.branchIndexId,
       jobData.ingestionAttempt,
@@ -141,7 +195,7 @@ export async function processChunkEmbeddingJob(
     }
   };
 
-  let claimed: CodeChunkRecord[] = [];
+  let claimed: CodeChunkRecord[] | undefined;
   try {
     claimed = await deps.chunkStore.claimBatchChunks(
       jobData.branchIndexId,
@@ -187,6 +241,7 @@ export async function processChunkEmbeddingJob(
       ...logContext,
       claimedChunkCount: chunks.length,
     });
+    await assertStillAuthorized();
     const texts = chunks.map((chunk) => buildChunkEmbeddingText(chunk));
     const embeddings = await deps.embedder(texts);
     if (embeddings.length !== chunks.length) {
@@ -203,6 +258,7 @@ export async function processChunkEmbeddingJob(
       throw new Error("Batch embedding persistence is not configured.");
     }
 
+    await assertStillAuthorized();
     await deps.chunkStore.persistBatchEmbeddings(
       jobData.branchIndexId,
       jobData.ingestionAttempt,
@@ -233,6 +289,19 @@ export async function processChunkEmbeddingJob(
       error: error instanceof Error ? error.message : String(error),
     });
 
+    if (isIngestionRevokedError(error)) {
+      // Terminal: do not leave retryable staged chunks behind.
+      await deps.chunkStore.failIngestion?.(
+        jobData.branchIndexId,
+        jobData.ingestionAttempt,
+        jobData.processingToken,
+        error instanceof Error
+          ? error.message
+          : "GitHub authorization was revoked.",
+      );
+      throw error;
+    }
+
     if (deps.chunkStore.markBatchFailed) {
       try {
         await deps.chunkStore.markBatchFailed(
@@ -240,7 +309,7 @@ export async function processChunkEmbeddingJob(
           jobData.ingestionAttempt,
           jobData.processingToken,
           batchExecutionToken,
-          claimed.map((chunk) => chunk.id),
+          claimed?.map((chunk) => chunk.id) ?? [],
         );
         console.info("Marked still-owned batch chunks failed", logContext);
       } catch (failureError) {
@@ -270,7 +339,18 @@ export function startChunkEmbeddingWorker(
       console.log(
         `Worker starting chunk batch for branchIndex ${job.data.branchIndexId} (${job.data.chunkIds.length} chunks)`,
       );
-      await processChunkEmbeddingJob(job.data, deps);
+      try {
+        await processChunkEmbeddingJob(job.data, deps);
+      } catch (error) {
+        if (isIngestionRevokedError(error)) {
+          throw new UnrecoverableError(
+            error instanceof Error
+              ? error.message
+              : "GitHub authorization was revoked.",
+          );
+        }
+        throw error;
+      }
     },
     {
       connection: createRedisConnection({

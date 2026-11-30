@@ -60,6 +60,22 @@ export function readGitHubAppConfig(
   };
 }
 
+/**
+ * Phase 7 webhook secret. Kept separate from the App config so endpoints that
+ * only verify signatures do not require installation settings to be present.
+ */
+export function readGitHubWebhookSecret(
+  env: Record<string, string | undefined> = process.env,
+): string {
+  const secret = env.GITHUB_APP_WEBHOOK_SECRET?.trim();
+  if (!secret) {
+    throw new GitHubOAuthConfigurationError(
+      "GITHUB_APP_WEBHOOK_SECRET must be set to verify GitHub webhook deliveries.",
+    );
+  }
+  return secret;
+}
+
 let cachedConfig: GitHubAppConfig | null = null;
 
 export function getGitHubAppConfig(): GitHubAppConfig {

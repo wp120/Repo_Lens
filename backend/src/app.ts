@@ -7,6 +7,7 @@ import { healthRouter } from "./routes/health.js";
 import { repositoriesRouter } from "./routes/repositories.js";
 import { conversationsRouter } from "./routes/conversations.js";
 import { githubConnectionRouter } from "./routes/githubConnection.js";
+import { githubWebhookRouter } from "./routes/githubWebhook.js";
 
 export const app = express();
 
@@ -17,9 +18,17 @@ app.use(
     origin: getFrontendOrigin(),
     credentials: true,
     methods: ["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
-    allowedHeaders: ["Content-Type", "X-CSRF-Token"],
+    allowedHeaders: [
+      "Content-Type",
+      "X-CSRF-Token",
+      "X-Hub-Signature-256",
+      "X-GitHub-Event",
+      "X-GitHub-Delivery",
+    ],
   }),
 );
+// Must precede express.json: webhook signatures cover the original raw bytes.
+app.use("/api/integrations/github/webhook", githubWebhookRouter);
 app.use(express.json({ limit: "16kb" }));
 app.use(sessionMiddleware);
 app.use("/api/health", healthRouter);

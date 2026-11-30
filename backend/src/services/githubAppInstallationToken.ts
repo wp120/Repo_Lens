@@ -111,6 +111,14 @@ export interface GitHubAppInstallationTokenService {
     repositoryIds?: readonly (number | bigint)[],
     permissions?: Record<string, string>,
   ): Promise<GitHubInstallationToken>;
+  /**
+   * Phase 7: evicts cached credentials after uninstall/suspend or repository
+   * removal. Returns the number of cache keys removed when supported.
+   */
+  invalidateInstallationTokens?(
+    installationId: bigint | number | string,
+    repositoryIds?: readonly (number | bigint)[],
+  ): Promise<number>;
 }
 
 export interface GitHubAppInstallationTokenServiceDependencies {
@@ -333,7 +341,11 @@ export function createGitHubAppInstallationTokenClient(
     dependencies.signJwt ?? createAppJwtSigner(config().privateKey);
 
   return {
-    async createInstallationAccessToken(installationId, repositoryIds, permissions) {
+    async createInstallationAccessToken(
+      installationId,
+      repositoryIds,
+      permissions,
+    ) {
       const scope = normalizeRepositoryIds(repositoryIds);
       const body: Record<string, unknown> = {};
       if (scope.length > 0) body.repository_ids = scope;
@@ -592,9 +604,20 @@ export function createGitHubAppInstallationTokenService(
     ) {
       return resolveToken(installationId, repositoryIds, permissions);
     },
-    async getInstallationToken(installationId, repositoryIds = [], permissions) {
+    async getInstallationToken(
+      installationId,
+      repositoryIds = [],
+      permissions,
+    ) {
       return (await resolveToken(installationId, repositoryIds, permissions))
         .token;
+    },
+    async invalidateInstallationTokens(installationId, repositoryIds = []) {
+      const id = parseInstallationId(installationId);
+      if (id === null) return 0;
+      const invalidate = cache().invalidateInstallation;
+      if (!invalidate) return 0;
+      return invalidate.call(cache(), config().appId, id, repositoryIds);
     },
   };
 }

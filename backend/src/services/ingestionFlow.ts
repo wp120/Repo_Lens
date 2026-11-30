@@ -32,11 +32,18 @@ export interface IngestionStore {
     githubRepoId: bigint,
     branchName: string,
   ): Promise<IngestionBranch | null>;
-  attachUser(userId: string, branchIndexId: string): Promise<void>;
+  attachUser(
+    userId: string,
+    branchIndexId: string,
+    /** Phase 7: marks legacy rows as private when installation authorization was used. */
+    isPrivate?: boolean,
+  ): Promise<void>;
   acceptIngestion(
     userId: string,
     repository: GitHubRepositoryMetadata,
     lifetimeLimit: number,
+    /** Phase 7: true only for installation-authorized private repositories. */
+    isPrivate?: boolean,
   ): Promise<IngestionStoreResult>;
   markEnqueueFailed(
     branchIndexId: string,
@@ -93,7 +100,11 @@ export async function initiateRepositoryIngestion(
   );
 
   if (existing && isAvailableStatus(existing.status)) {
-    await dependencies.store.attachUser(userId, existing.id);
+    await dependencies.store.attachUser(
+      userId,
+      existing.id,
+      authorization ? true : undefined,
+    );
     return toAttachedOutcome(repository, existing, authorization);
   }
   if (existing && existing.status !== "failed") {
@@ -108,6 +119,7 @@ export async function initiateRepositoryIngestion(
     userId,
     repository,
     dependencies.lifetimeLimit,
+    authorization ? true : undefined,
   );
   if (result.state === "available") {
     return toAttachedOutcome(repository, result.branch, authorization);
@@ -179,15 +191,21 @@ const prismaIngestionStore: IngestionStore = {
       : null;
   },
 
-  async attachUser(userId, branchIndexId) {
+  async attachUser(userId, branchIndexId, isPrivate) {
     await prisma.userBranchAccess.upsert({
       where: { userId_branchIndexId: { userId, branchIndexId } },
       create: { userId, branchIndexId },
       update: {},
     });
+    if (isPrivate) {
+      await prisma.repository.updateMany({
+        where: { branchIndexes: { some: { id: branchIndexId } } },
+        data: { isPrivate: true },
+      });
+    }
   },
 
-  async acceptIngestion(userId, repository, lifetimeLimit) {
+  async acceptIngestion(userId, repository, lifetimeLimit, isPrivate) {
     return prisma.$transaction(async (transaction) => {
       const repositoryRecord = await transaction.repository.upsert({
         where: { githubRepoId: repository.githubRepoId },
@@ -197,12 +215,14 @@ const prismaIngestionStore: IngestionStore = {
           name: repository.name,
           htmlUrl: repository.htmlUrl,
           defaultBranch: repository.defaultBranch,
+          isPrivate: isPrivate ?? false,
         },
         update: {
           owner: repository.owner,
           name: repository.name,
           htmlUrl: repository.htmlUrl,
           defaultBranch: repository.defaultBranch,
+          ...(isPrivate === undefined ? {} : { isPrivate }),
         },
         select: { id: true },
       });

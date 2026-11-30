@@ -80,6 +80,8 @@ export interface GithubConnectionStore {
     values: StoredTokenValues,
   ): Promise<GithubConnectionRow>;
   markReconnectionRequired(id: string): Promise<void>;
+  /** Phase 7: revoked OAuth grants are disconnected and cannot be refreshed. */
+  markRevoked?(id: string): Promise<void>;
   deleteForUser(userId: string): Promise<void>;
 }
 
@@ -110,6 +112,16 @@ export const prismaGithubConnectionStore: GithubConnectionStore = {
       },
     });
   },
+  async markRevoked(id) {
+    await prisma.githubConnection.update({
+      where: { id },
+      data: {
+        status: "revoked",
+        accessTokenCiphertext: "",
+        refreshTokenCiphertext: "",
+      },
+    });
+  },
   async deleteForUser(userId) {
     await prisma.githubConnection.deleteMany({ where: { userId } });
   },
@@ -122,7 +134,7 @@ export type PublicInstallationStatus = UserInstallationSummary;
 
 export interface PublicConnectionStatus {
   connected: boolean;
-  status: "connected" | "reconnection_required" | null;
+  status: "connected" | "reconnection_required" | "revoked" | null;
   username: string | null;
   connectedAt: string | null;
   accessTokenExpiresAt: string | null;
@@ -278,9 +290,11 @@ export function createGitHubConnectionService(
       return {
         connected: connection.status === "connected",
         status:
-          connection.status === "reconnection_required"
-            ? "reconnection_required"
-            : "connected",
+          connection.status === "connected"
+            ? "connected"
+            : connection.status === "revoked"
+              ? "revoked"
+              : "reconnection_required",
         username: connection.githubUsername,
         connectedAt: connection.connectedAt.toISOString(),
         accessTokenExpiresAt: connection.accessTokenExpiresAt.toISOString(),
@@ -308,7 +322,7 @@ export function createGitHubConnectionService(
 
     async getValidAccessToken(userId) {
       const connection = await store().findByUserId(userId);
-      if (!connection || connection.status === "reconnection_required") {
+      if (!connection || connection.status !== "connected") {
         throw new GitHubOAuthError(
           "Connect a GitHub account before using this feature.",
           "connection_required",
@@ -354,7 +368,7 @@ async function refreshAccessToken(
       await sleep(REFRESH_WAIT_MS);
       const current = await store().findById(connectionId);
       if (!current) break;
-      if (current.status === "reconnection_required") break;
+      if (current.status !== "connected") break;
       if (
         now() <
         current.accessTokenExpiresAt.getTime() - TOKEN_EXPIRY_SKEW_MS
@@ -371,7 +385,7 @@ async function refreshAccessToken(
 
   try {
     const current = await store().findById(connectionId);
-    if (!current || current.status === "reconnection_required") {
+    if (!current || current.status !== "connected") {
       throw new GitHubOAuthError(
         "The GitHub connection must be reconnected.",
         "reconnection_required",

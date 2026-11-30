@@ -12,6 +12,11 @@ import {
   closeChunkEmbeddingWorker,
 } from "./jobs/chunkEmbeddingWorker.js";
 import { closeChunkEmbeddingQueue } from "./jobs/chunkEmbeddingQueue.js";
+import { closeGitHubWebhookQueue } from "./jobs/githubWebhookQueue.js";
+import {
+  startGitHubWebhookWorker,
+  closeGitHubWebhookWorker,
+} from "./jobs/githubWebhookWorker.js";
 import { closeVoyageRateLimiter } from "./services/voyageRateLimiter.js";
 import {
   closeOAuthRedis,
@@ -24,6 +29,7 @@ await sessionRedis.connect();
 await connectOAuthRedis();
 startIngestionWorker();
 startChunkEmbeddingWorker();
+startGitHubWebhookWorker();
 const server = app.listen(port, () => {
   console.log(`RepoLens API listening on http://localhost:${port}`);
 });
@@ -38,6 +44,8 @@ for (const signal of ["SIGINT", "SIGTERM"] as const) {
         closeChunkEmbeddingQueue(),
         closeIngestionWorker(),
         closeChunkEmbeddingWorker(),
+        closeGitHubWebhookWorker(),
+        closeGitHubWebhookQueue(),
         closeVoyageRateLimiter(),
         closeOAuthRedis(),
       ]).finally(() => process.exit(0));

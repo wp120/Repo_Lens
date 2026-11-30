@@ -148,7 +148,11 @@ export async function authorizePrivateRepository(
   let temporaryFailure = false;
 
   for (const installation of installations) {
-    if (installation.isSuspended || installation.suspendedAt) {
+    if (
+      installation.isSuspended ||
+      installation.suspendedAt ||
+      !isActiveInstallation(installation)
+    ) {
       failures.add("suspended");
       continue;
     }
@@ -247,7 +251,24 @@ function connectionRequired(): PrivateRepositoryAccessError {
   );
 }
 
-function hasRequiredPermissions(permissions: Record<string, string>): boolean {
+/**
+ * Phase 7: a database row can remain after uninstall/suspend. Only an active,
+ * non-uninstalled row may authorize access. The optional read keeps older test
+ * fixtures and pre-Phase-7 rows working.
+ */
+export function isActiveInstallation(
+  installation: GithubAppInstallationRow,
+): boolean {
+  const row = installation as GithubAppInstallationRow & {
+    isActive?: boolean;
+    uninstalledAt?: Date | null;
+  };
+  return row.isActive !== false && !row.uninstalledAt;
+}
+
+export function hasRequiredPermissions(
+  permissions: Record<string, string>,
+): boolean {
   const contents = permissions.contents;
   if (contents !== "read" && contents !== "write") return false;
   const metadata = permissions.metadata;
@@ -259,7 +280,7 @@ function hasRequiredPermissions(permissions: Record<string, string>): boolean {
  * trusting `repository_selection = all`, which does not grant access to every
  * repository of every account.
  */
-async function installationContainsRepository(
+export async function installationContainsRepository(
   githubRepoId: bigint,
   token: string,
   fetcher: typeof fetch,

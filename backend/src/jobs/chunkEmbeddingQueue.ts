@@ -26,17 +26,14 @@ export interface ChunkEmbeddingJob {
   processingToken: string;
   commitSha: string;
   chunkIds: string[];
+  /** Phase 7: only installation IDs are queued, never access tokens. */
+  githubInstallationId?: string;
 }
 
 let chunkEmbeddingQueue: Queue<ChunkEmbeddingJob> | undefined;
 
-export function enqueueChunkEmbeddings(
-  job: ChunkEmbeddingJob,
-): Promise<void> {
-  if (job.chunkIds.length === 0) {
-    return Promise.resolve();
-  }
-
+/** Shared queue instance so webhook revocation can inspect/cancel its jobs. */
+export function getChunkEmbeddingQueue(): Queue<ChunkEmbeddingJob> {
   chunkEmbeddingQueue ??= new Queue<ChunkEmbeddingJob>("chunk-embedding", {
     connection: createRedisConnection({
       connectTimeout: 10_000,
@@ -44,8 +41,15 @@ export function enqueueChunkEmbeddings(
         attempt > 3 ? null : Math.min(attempt * 250, 1000),
     }),
   });
+  return chunkEmbeddingQueue;
+}
 
-  const queue = chunkEmbeddingQueue;
+export function enqueueChunkEmbeddings(job: ChunkEmbeddingJob): Promise<void> {
+  if (job.chunkIds.length === 0) {
+    return Promise.resolve();
+  }
+
+  const queue = getChunkEmbeddingQueue();
   return queue
     .add("embed-batch", job, {
       jobId: `chunk-${job.branchIndexId}-${job.ingestionAttempt}-${job.processingToken}-${job.chunkIds[0]}`,

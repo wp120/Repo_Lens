@@ -18,9 +18,20 @@ export interface GitHubAppTokenCache {
     record: CachedGitHubAppToken,
     ttlMs: number,
   ): Promise<void>;
+  /**
+   * Phase 7: removes cached credentials for an installation. When repository
+   * IDs are supplied, only tokens scoped to those repositories are removed.
+   * Optional so injected test caches remain simple.
+   */
+  invalidateInstallation?(
+    appId: bigint,
+    installationId: bigint,
+    repositoryIds?: readonly (number | bigint)[],
+  ): Promise<number>;
 }
 
-export type GitHubAppTokenRedis = Pick<OAuthRedis, "get" | "set">;
+export type GitHubAppTokenRedis = Pick<OAuthRedis, "get" | "set"> &
+  Partial<Pick<OAuthRedis, "keys" | "del">>;
 
 /**
  * GitHub's `repositories` parameter only accepts bare repository names, so
@@ -44,7 +55,7 @@ export function normalizeRepositoryIds(
   return [...new Set(ids)].sort((left, right) => left - right);
 }
 
-function scopeKeyPart(scope: readonly (number | bigint)[]): string {
+export function scopeKeyPart(scope: readonly (number | bigint)[]): string {
   const ids = normalizeRepositoryIds(scope);
   if (ids.length === 0) return "all";
   return createHash("sha256").update(ids.join("\n")).digest("hex");
@@ -131,6 +142,32 @@ export function createRedisGitHubAppTokenCache(
 
     async write(key, record, ttlMs) {
       await redis.set(key, JSON.stringify(record), "PX", ttlMs);
+    },
+
+    async invalidateInstallation(appId, installationId, repositoryIds) {
+      if (!redis.keys || !redis.del) return 0;
+      const scopes =
+        repositoryIds && normalizeRepositoryIds(repositoryIds).length > 0
+          ? normalizeRepositoryIds(repositoryIds).map((id) =>
+              scopeKeyPart([id]),
+            )
+          : undefined;
+      const patterns = scopes
+        ? scopes.map(
+            (scope) => `${TOKEN_PREFIX}${appId}:${installationId}:${scope}*`,
+          )
+        : [`${TOKEN_PREFIX}${appId}:${installationId}:*`];
+
+      const keys = new Set<string>();
+      for (const pattern of patterns) {
+        for (const key of await redis.keys(pattern)) keys.add(key);
+      }
+      const all = [...keys];
+      for (let index = 0; index < all.length; index += 500) {
+        const batch = all.slice(index, index + 500);
+        if (batch.length > 0) await redis.del(...batch);
+      }
+      return all.length;
     },
   };
 }

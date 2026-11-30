@@ -46,7 +46,8 @@ export interface IngestionJob {
 
 let ingestionQueue: Queue<IngestionJob> | undefined;
 
-export function enqueueIngestion(job: IngestionJob): Promise<void> {
+/** Shared queue instance so webhook revocation can inspect/cancel its jobs. */
+export function getIngestionQueue(): Queue<IngestionJob> {
   ingestionQueue ??= new Queue<IngestionJob>("repository-ingestion", {
     connection: createRedisConnection({
       connectTimeout: 10_000,
@@ -54,7 +55,11 @@ export function enqueueIngestion(job: IngestionJob): Promise<void> {
         attempt > 3 ? null : Math.min(attempt * 250, 1000),
     }),
   });
-  const queue = ingestionQueue;
+  return ingestionQueue;
+}
+
+export function enqueueIngestion(job: IngestionJob): Promise<void> {
+  const queue = getIngestionQueue();
   return queue
     .add("index-branch", job, {
       jobId: `branch-${job.branchIndexId}-${job.attempt}`,

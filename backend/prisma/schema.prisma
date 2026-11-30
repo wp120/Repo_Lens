@@ -33,6 +33,7 @@ model GithubConnection {
   refreshTokenExpiresAt  DateTime @map("refresh_token_expires_at") @db.Timestamptz(6)
   status                 String   @default("connected") @db.VarChar(32)
   connectedAt            DateTime @default(now()) @map("connected_at") @db.Timestamptz(6)
+
   updatedAt              DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
   user                   User     @relation(fields: [userId], references: [id], onDelete: Cascade)
   appInstallations       GithubAppInstallation[]
@@ -56,14 +57,54 @@ model GithubAppInstallation {
   suspendedAt         DateTime?        @map("suspended_at") @db.Timestamptz(6)
   suspendedBy         String?          @map("suspended_by") @db.VarChar(255)
   isSuspended         Boolean          @default(false) @map("is_suspended")
+  /** Phase 7: false after uninstall/suspend; never authorizes access when false. */
+  isActive            Boolean          @default(true) @map("is_active")
+  uninstalledAt       DateTime?        @map("uninstalled_at") @db.Timestamptz(6)
   createdAt           DateTime         @default(now()) @map("created_at") @db.Timestamptz(6)
   updatedAt           DateTime         @updatedAt @map("updated_at") @db.Timestamptz(6)
   user                User             @relation(fields: [userId], references: [id], onDelete: Cascade)
   connection          GithubConnection @relation(fields: [githubConnectionId], references: [id], onDelete: Cascade)
+  repositories        GithubInstallationRepository[]
 
   @@index([userId])
   @@index([githubConnectionId])
   @@map("github_app_installations")
+}
+
+/**
+ * Phase 7: per-installation repository access metadata. GitHub's actual
+ * repository listing remains the source of truth; this records webhook-observed
+ * changes so workers stop before making another authenticated request.
+ */
+model GithubInstallationRepository {
+  id                String                @id @default(uuid()) @db.Uuid
+  installationRefId String                @map("installation_ref_id") @db.Uuid
+  githubRepoId      BigInt                @map("github_repo_id")
+  isAccessible      Boolean               @default(true) @map("is_accessible")
+  /** True only when this repository was ingested through installation auth. */
+  isPrivate         Boolean               @default(false) @map("is_private")
+  updatedAt         DateTime              @updatedAt @map("updated_at") @db.Timestamptz(6)
+  installation      GithubAppInstallation @relation(fields: [installationRefId], references: [id], onDelete: Cascade)
+
+  @@unique([installationRefId, githubRepoId])
+  @@index([githubRepoId])
+  @@map("github_installation_repositories")
+}
+
+/** Phase 7: durable webhook delivery ledger; payloads are not stored. */
+model GithubWebhookDelivery {
+  deliveryId  String    @id @db.VarChar(64)
+  event       String    @db.VarChar(64)
+  action      String?   @db.VarChar(64)
+  status      String    @default("pending") @db.VarChar(16)
+  attempts    Int       @default(0)
+  error       String?   @db.Text
+  createdAt   DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt   DateTime  @updatedAt @map("updated_at") @db.Timestamptz(6)
+  processedAt DateTime? @map("processed_at") @db.Timestamptz(6)
+
+  @@index([status])
+  @@map("github_webhook_deliveries")
 }
 
 model Repository {
@@ -73,6 +114,8 @@ model Repository {
   name          String        @db.VarChar(255)
   htmlUrl       String        @map("html_url") @db.VarChar(2048)
   defaultBranch String        @map("default_branch") @db.VarChar(255)
+  /** Phase 7: only private repositories are subject to revocation cleanup. */
+  isPrivate     Boolean       @default(false) @map("is_private")
   createdAt     DateTime      @default(now()) @map("created_at") @db.Timestamptz(6)
   updatedAt     DateTime      @updatedAt @map("updated_at") @db.Timestamptz(6)
   branchIndexes BranchIndex[]
