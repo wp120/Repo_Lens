@@ -1,5 +1,9 @@
 import { UnrecoverableError, Worker, type Job } from "bullmq";
+import { fork } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { createRedisConnection } from "../config/redis.js";
 import { ingestionLimits } from "../config/ingestionLimits.js";
 import { prisma as defaultPrisma } from "../database/prisma.js";
@@ -465,6 +469,99 @@ export function workerFailureError(error: unknown): Error {
     : new Error("Unknown repository ingestion failure.");
 }
 
+interface IngestionRunnerResult {
+  ok: boolean;
+  unrecoverable?: boolean;
+  message?: string;
+}
+
+function resolveIngestionRunner(): { command: string; args: string[] } {
+  const dir = path.dirname(fileURLToPath(import.meta.url));
+  const jsRunner = path.join(dir, "ingestionJobRunner.js");
+  if (existsSync(jsRunner)) {
+    return { command: process.execPath, args: [jsRunner] };
+  }
+
+  const tsRunner = path.join(dir, "ingestionJobRunner.ts");
+  return {
+    command: process.execPath,
+    args: ["--import", "tsx", tsRunner],
+  };
+}
+
+async function runIngestionJobInChild(jobData: IngestionJob): Promise<void> {
+  const runner = resolveIngestionRunner();
+  console.info("[ingestion-worker] spawning isolated ingestion job process", {
+    branchIndexId: jobData.branchIndexId,
+    attempt: jobData.attempt,
+    runner: path.basename(runner.args[runner.args.length - 1] ?? "unknown"),
+  });
+
+  const result = await new Promise<IngestionRunnerResult>((resolve, reject) => {
+    const child = fork(runner.args[0], runner.args.slice(1), {
+      execPath: runner.command,
+      stdio: ["pipe", "inherit", "inherit", "ipc"],
+      env: process.env,
+    });
+
+    let settled = false;
+    let runnerResult: IngestionRunnerResult | undefined;
+
+    child.on("message", (message: unknown) => {
+      if (
+        typeof message === "object" &&
+        message !== null &&
+        "ok" in message &&
+        typeof (message as { ok: unknown }).ok === "boolean"
+      ) {
+        runnerResult = message as IngestionRunnerResult;
+      }
+    });
+
+    child.on("error", (error) => {
+      if (settled) return;
+      settled = true;
+      reject(error);
+    });
+
+    child.on("exit", (code, signal) => {
+      if (settled) return;
+      settled = true;
+      if (runnerResult) {
+        resolve(runnerResult);
+        return;
+      }
+      if (code === 0) {
+        resolve({ ok: true });
+        return;
+      }
+      reject(
+        new Error(
+          `Ingestion job process exited before reporting result (code=${String(code)} signal=${String(signal)}).`,
+        ),
+      );
+    });
+
+    child.stdin?.on("error", (error) => {
+      if (settled) return;
+      settled = true;
+      child.kill("SIGTERM");
+      reject(error);
+    });
+    child.stdin?.end(JSON.stringify(jobData));
+  });
+
+  if (result.ok) {
+    return;
+  }
+
+  const message = result.message?.trim() || "Repository ingestion failed.";
+  if (result.unrecoverable) {
+    throw new UnrecoverableError(message);
+  }
+  throw new Error(message);
+}
+
 export async function handleIngestionJobFailure(
   job: Pick<Job<IngestionJob>, "data" | "getState"> &
     Partial<Pick<Job<IngestionJob>, "attemptsMade" | "opts">>,
@@ -554,6 +651,13 @@ export function startIngestionWorker(
       console.log(
         `Worker starting job for repoId: ${job.data.repositoryId}, branchId: ${job.data.branchIndexId}`,
       );
+      // Run the actual ingestion in a short-lived child process so native/WASM
+      // memory is fully reclaimed by the OS after each repo (important on 512MB).
+      if (deps === defaultWorkerDependencies) {
+        await runIngestionJobInChild(job.data);
+        return;
+      }
+
       try {
         await processIngestionJob(job.data, deps);
       } catch (error) {
