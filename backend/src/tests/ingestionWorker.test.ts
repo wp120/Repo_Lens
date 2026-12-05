@@ -334,6 +334,7 @@ function createTestDependencies(options: {
   const deps: IngestionWorkerDependencies = {
     prisma: options.prisma as unknown as IngestionWorkerDependencies["prisma"],
     chunkStore: options.chunkStore,
+    enqueueBatchEmbeddings: async () => {},
     resolveCommit: async () => commit,
     fetchTree: async () => ({
       indexableFiles: files,

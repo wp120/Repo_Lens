@@ -1,4 +1,5 @@
 import { ingestionLimits } from "../config/ingestionLimits.js";
+import { isInstallationFetch } from "./githubApiAuthMarker.js";
 import { getGitHubJson, GitHubRepositoryError } from "./githubRepository.js";
 
 export const sourceExtensions = new Set([
@@ -453,24 +454,69 @@ export async function fetchBlobContent(
   fetcher: typeof fetch = fetch,
 ): Promise<string> {
   const apiRoot = `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repository)}`;
-  const blob = await getGitHubJson<BlobResponse>(
-    `${apiRoot}/git/blobs/${encodeURIComponent(blobSha)}`,
-    fetcher,
-  );
+  const url = `${apiRoot}/git/blobs/${encodeURIComponent(blobSha)}`;
 
-  if (typeof blob.content !== "string") {
+  let response: Response;
+  try {
+    const token = isInstallationFetch(fetcher)
+      ? undefined
+      : process.env.GITHUB_TOKEN;
+
+    const headers: Record<string, string> = {
+      // Raw avoids base64 JSON overhead and reduces peak memory per file.
+      Accept: "application/vnd.github.raw",
+      "User-Agent": "RepoLens",
+      "X-GitHub-Api-Version": "2022-11-28",
+    };
+
+    if (token) {
+      headers["Authorization"] = `Bearer ${token}`;
+    }
+
+    response = await fetcher(url, {
+      headers,
+      signal: AbortSignal.timeout(10_000),
+    });
+  } catch (error) {
+    if (error instanceof GitHubRepositoryError) throw error;
     throw new GitHubRepositoryError(
-      "GitHub returned invalid blob content.",
-      502,
+      "Could not reach GitHub. Please try again.",
+      503,
+      "temporary",
     );
   }
 
-  if (blob.encoding === "base64") {
-    const raw = Buffer.from(blob.content, "base64").toString("utf8");
-    return raw;
+  if (response.status === 404) {
+    throw new GitHubRepositoryError(
+      "The repository or branch was not found.",
+      404,
+      "not_found",
+    );
+  }
+  if (response.status === 403 || response.status === 429) {
+    throw new GitHubRepositoryError(
+      "GitHub API rate limit reached. Please try again later.",
+      503,
+      "temporary",
+    );
+  }
+  if (!response.ok) {
+    throw new GitHubRepositoryError(
+      "GitHub could not verify this repository right now.",
+      502,
+      "temporary",
+    );
   }
 
-  return blob.content;
+  try {
+    return await response.text();
+  } catch {
+    throw new GitHubRepositoryError(
+      "GitHub returned an invalid response.",
+      502,
+      "invalid_response",
+    );
+  }
 }
 
 function isTreeEntry(entry: unknown): entry is TreeEntry {
