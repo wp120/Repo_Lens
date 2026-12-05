@@ -173,8 +173,9 @@ export async function chunkSourceFile(
   if (grammar) {
     const parserSetup = await getTreeSitterParser(grammar);
     if (parserSetup) {
+      let tree: ReturnType<typeof parserSetup.parser.parse> | null = null;
       try {
-        const tree = parserSetup.parser.parse(content);
+        tree = parserSetup.parser.parse(content);
         if (tree && tree.rootNode && tree.rootNode.childCount > 0) {
           const chunks = chunkWithTreeSitter(
             tree.rootNode as unknown as AstNode,
@@ -193,6 +194,8 @@ export async function chunkSourceFile(
         }
       } catch {
         // Fall back to line chunking if tree-sitter parsing fails
+      } finally {
+        tree?.delete();
       }
     }
   }

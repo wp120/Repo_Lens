@@ -23,7 +23,6 @@ import {
   type ChunkerConfig,
 } from "../services/codeChunker.js";
 import { generateVoyageEmbeddings } from "../services/voyageEmbedding.js";
-import { buildChunkEmbeddingText } from "../services/embeddingContext.js";
 import {
   prismaCodeChunkStore,
   IngestionOwnershipLostError,
@@ -222,11 +221,20 @@ export async function processIngestionJob(
     );
     const files = inventory.indexableFiles;
 
+    if (!deps.enqueueBatchEmbeddings) {
+      throw new Error(
+        "Chunk embedding enqueue function is not configured for ingestion.",
+      );
+    }
+    if (!deps.chunkStore.stageChunks) {
+      throw new Error("Chunk staging is not configured for batch ingestion.");
+    }
+
     // Fetch eligible source files with size limits
     const maxFileBytes = ingestionLimits.maxFileSizeBytes;
     const maxTotalBytes = ingestionLimits.indexableSourceBytes;
     let cumulativeBytes = 0;
-    const allChunks: StorableCodeChunk[] = [];
+    const stagedChunkIds: string[] = [];
 
     for (const file of files) {
       if (file.size > maxFileBytes) {
@@ -256,125 +264,76 @@ export async function processIngestionJob(
         chunkOverlapLines: ingestionLimits.chunkOverlapLines,
       });
 
-      for (const chunk of chunks) {
-        allChunks.push({
-          ...chunk,
-          embedding: [],
-          branchIndexId: branchIndex.id,
-          sourceBlobSha: file.sha,
-        });
+      if (chunks.length === 0) {
+        continue;
       }
-    }
 
-    if (deps.enqueueBatchEmbeddings) {
-      for (const chunk of allChunks) {
-        chunk.id ??= stagedChunkId(branchIndex.id, jobData.attempt, chunk);
-      }
-      if (!deps.chunkStore.stageChunks) {
-        throw new Error("Chunk staging is not configured for batch ingestion.");
-      }
+      const fileChunks: StorableCodeChunk[] = chunks.map((chunk) => ({
+        ...chunk,
+        id: stagedChunkId(branchIndex.id, jobData.attempt, chunk),
+        embedding: [],
+        branchIndexId: branchIndex.id,
+        sourceBlobSha: file.sha,
+      }));
 
       await deps.chunkStore.stageChunks(
         branchIndex.id,
         jobData.attempt,
         processingToken,
-        allChunks,
+        fileChunks,
       );
-      console.info("Staged chunks for embedding", {
+      for (const chunk of fileChunks) {
+        if (!chunk.id) {
+          throw new Error("Staged chunk is missing its database ID.");
+        }
+        stagedChunkIds.push(chunk.id);
+      }
+    }
+
+    console.info("Staged chunks for embedding", {
+      branchIndexId: branchIndex.id,
+      ingestionAttempt: jobData.attempt,
+      commitSha,
+      chunkCount: stagedChunkIds.length,
+    });
+
+    if (stagedChunkIds.length === 0) {
+      if (!deps.chunkStore.finalizeIngestion) {
+        throw new Error("Ingestion finalization is not configured.");
+      }
+      await deps.chunkStore.finalizeIngestion(
+        branchIndex.id,
+        jobData.attempt,
+        processingToken,
+        commitSha,
+      );
+      return;
+    }
+
+    for (
+      let start = 0;
+      start < stagedChunkIds.length;
+      start += ingestionLimits.embeddingBatchSize
+    ) {
+      const chunkIds = stagedChunkIds.slice(
+        start,
+        start + ingestionLimits.embeddingBatchSize,
+      );
+
+      await deps.enqueueBatchEmbeddings({
         branchIndexId: branchIndex.id,
         ingestionAttempt: jobData.attempt,
-        commitSha,
-        chunkCount: allChunks.length,
-      });
-
-      if (allChunks.length === 0) {
-        if (!deps.chunkStore.finalizeIngestion) {
-          throw new Error("Ingestion finalization is not configured.");
-        }
-        await deps.chunkStore.finalizeIngestion(
-          branchIndex.id,
-          jobData.attempt,
-          processingToken,
-          commitSha,
-        );
-      } else {
-        for (
-          let start = 0;
-          start < allChunks.length;
-          start += ingestionLimits.embeddingBatchSize
-        ) {
-          const batch = allChunks.slice(
-            start,
-            start + ingestionLimits.embeddingBatchSize,
-          );
-          const chunkIds = batch.map((chunk) => {
-            if (!chunk.id) {
-              throw new Error("Staged chunk is missing its database ID.");
-            }
-            return chunk.id;
-          });
-
-          await deps.enqueueBatchEmbeddings({
-            branchIndexId: branchIndex.id,
-            ingestionAttempt: jobData.attempt,
-            processingToken,
-            commitSha,
-            chunkIds,
-          });
-          console.info("Enqueued chunk embedding batch", {
-            branchIndexId: branchIndex.id,
-            ingestionAttempt: jobData.attempt,
-            chunkCount: chunkIds.length,
-          });
-        }
-      }
-      return;
-    }
-
-    // Generate embeddings in batches via Voyage AI
-    if (allChunks.length > 0) {
-      const texts = allChunks.map((c) => buildChunkEmbeddingText(c));
-      const embeddings = await deps.embedder(texts);
-
-      if (embeddings.length !== allChunks.length) {
-        throw new Error(
-          `Embedding count mismatch (expected ${allChunks.length}, got ${embeddings.length}).`,
-        );
-      }
-
-      for (let i = 0; i < allChunks.length; i++) {
-        allChunks[i].embedding = embeddings[i];
-      }
-    }
-
-    // Store chunks and embeddings atomically
-    if (!deps.chunkStore.saveChunks) {
-      throw new Error("Chunk persistence is not configured.");
-    }
-    await deps.chunkStore.saveChunks(
-      branchIndex.id,
-      jobData.attempt,
-      processingToken,
-      allChunks,
-      commitSha,
-    );
-
-    const readyTransition = await deps.prisma.branchIndex.updateMany({
-      where: {
-        id: branchIndex.id,
-        ingestionAttempt: jobData.attempt,
-        status: "ingesting",
         processingToken,
-      },
-      data: {
-        status: "ready",
-        lastError: null,
-        processingToken: null,
-      },
-    });
-    if (readyTransition.count === 0) {
-      return;
+        commitSha,
+        chunkIds,
+      });
+      console.info("Enqueued chunk embedding batch", {
+        branchIndexId: branchIndex.id,
+        ingestionAttempt: jobData.attempt,
+        chunkCount: chunkIds.length,
+      });
     }
+    return;
   } catch (error) {
     if (error instanceof IngestionOwnershipLostError) {
       return;
@@ -512,10 +471,22 @@ export async function handleIngestionJobFailure(
 
 let ingestionWorker: Worker<IngestionJob> | undefined;
 
+function positiveIntegerEnv(name: string, fallback: number): number {
+  const raw = process.env[name];
+  if (raw === undefined) return fallback;
+  const value = Number(raw);
+  if (!Number.isSafeInteger(value) || value <= 0) {
+    throw new Error(`${name} must be a positive integer.`);
+  }
+  return value;
+}
+
 export function startIngestionWorker(
   deps: IngestionWorkerDependencies = defaultWorkerDependencies,
 ): Worker<IngestionJob> {
   if (ingestionWorker) return ingestionWorker;
+
+  const concurrency = positiveIntegerEnv("REPOLENS_INGESTION_CONCURRENCY", 1);
 
   ingestionWorker = new Worker<IngestionJob>(
     "repository-ingestion",
@@ -538,7 +509,7 @@ export function startIngestionWorker(
         retryStrategy: (attempt) =>
           attempt > 3 ? null : Math.min(attempt * 250, 1000),
       }),
-      concurrency: 2,
+      concurrency,
       lockDuration: 300_000,
     },
   );
@@ -554,18 +525,16 @@ export function startIngestionWorker(
         err,
         deps.prisma,
         deps.chunkStore,
-      ).catch(
-        (failureError: unknown) => {
-          console.error("Could not record terminal ingestion failure", {
-            branchIndexId: job.data.branchIndexId,
-            attempt: job.data.attempt,
-            error:
-              failureError instanceof Error
-                ? failureError.message
-                : "Unknown database error",
-          });
-        },
-      );
+      ).catch((failureError: unknown) => {
+        console.error("Could not record terminal ingestion failure", {
+          branchIndexId: job.data.branchIndexId,
+          attempt: job.data.attempt,
+          error:
+            failureError instanceof Error
+              ? failureError.message
+              : "Unknown database error",
+        });
+      });
     }
   });
 
