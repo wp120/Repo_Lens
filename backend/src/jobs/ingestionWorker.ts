@@ -133,10 +133,27 @@ export const defaultWorkerDependencies: IngestionWorkerDependencies = {
   embedder: (texts) => generateVoyageEmbeddings(texts),
 };
 
+function logMemory(stage: string, details: Record<string, unknown> = {}): void {
+  const m = process.memoryUsage();
+  console.info("[ingestion-memory]", {
+    stage,
+    rssMb: Math.round(m.rss / 1024 / 1024),
+    heapUsedMb: Math.round(m.heapUsed / 1024 / 1024),
+    heapTotalMb: Math.round(m.heapTotal / 1024 / 1024),
+    externalMb: Math.round(m.external / 1024 / 1024),
+    arrayBuffersMb: Math.round(m.arrayBuffers / 1024 / 1024),
+    ...details,
+  });
+}
+
 export async function processIngestionJob(
   jobData: IngestionJob,
   deps: IngestionWorkerDependencies = defaultWorkerDependencies,
 ): Promise<void> {
+  logMemory("job:start", {
+    branchIndexId: jobData.branchIndexId,
+    attempt: jobData.attempt,
+  });
   // The enqueue-time token is reused across retries of this attempt. Legacy
   // jobs that lack it still get a per-execution token.
   const processingToken = jobData.processingToken ?? randomUUID();
@@ -201,6 +218,7 @@ export async function processIngestionJob(
       branchIndex.branchName,
       githubFetch,
     );
+    logMemory("after:resolveCommit", { branchIndexId: branchIndex.id });
 
     // Retrieve and validate complete file tree and limits
     const inventory = await deps.fetchTree(
@@ -210,6 +228,11 @@ export async function processIngestionJob(
       ingestionLimits,
       githubFetch,
     );
+    logMemory("after:fetchTree", {
+      branchIndexId: branchIndex.id,
+      indexableFileCount: inventory.indexableFiles.length,
+      repositoryFilePathCount: inventory.repositoryFilePaths.length,
+    });
     if (!deps.chunkStore.stageRepositoryFilePaths) {
       throw new Error("Repository structure staging is not configured.");
     }
@@ -219,6 +242,9 @@ export async function processIngestionJob(
       processingToken,
       inventory.repositoryFilePaths,
     );
+    logMemory("after:stageRepositoryFilePaths", {
+      branchIndexId: branchIndex.id,
+    });
     const files = inventory.indexableFiles;
 
     if (!deps.enqueueBatchEmbeddings) {
@@ -236,7 +262,14 @@ export async function processIngestionJob(
     let cumulativeBytes = 0;
     const stagedChunkIds: string[] = [];
 
-    for (const file of files) {
+    for (const [index, file] of files.entries()) {
+      logMemory("file:start", {
+        branchIndexId: branchIndex.id,
+        file: file.path,
+        fileSize: file.size,
+        index: index + 1,
+        totalFiles: files.length,
+      });
       if (file.size > maxFileBytes) {
         throw new Error(
           `File ${file.path} (${file.size} bytes) exceeds individual file limit (${maxFileBytes} bytes).`,
@@ -255,6 +288,11 @@ export async function processIngestionJob(
         file.sha,
         githubFetch,
       );
+      logMemory("file:fetched", {
+        branchIndexId: branchIndex.id,
+        file: file.path,
+        contentChars: content.length,
+      });
 
       const chunks = await deps.chunker(file.path, content, commitSha, {
         maxChunkChars: ingestionLimits.maxChunkChars,
@@ -265,6 +303,10 @@ export async function processIngestionJob(
       });
 
       if (chunks.length === 0) {
+        logMemory("file:skipped-empty", {
+          branchIndexId: branchIndex.id,
+          file: file.path,
+        });
         continue;
       }
 
@@ -288,6 +330,12 @@ export async function processIngestionJob(
         }
         stagedChunkIds.push(chunk.id);
       }
+      logMemory("file:staged", {
+        branchIndexId: branchIndex.id,
+        file: file.path,
+        chunkCount: fileChunks.length,
+        stagedChunkIdCount: stagedChunkIds.length,
+      });
     }
 
     console.info("Staged chunks for embedding", {
