@@ -10,7 +10,7 @@
     "test": "tsx --test src/tests/*.test.ts eval/*.test.ts",
     "test:eval": "tsx --test eval/*.test.ts",
     "eval": "tsx eval/run.ts",
-    "start": "node dist/server.js",
+    "start": "node --expose-gc --max-old-space-size=384 dist/server.js",
     "prisma:generate": "prisma generate --config prisma.config.ts",
     "prisma:validate": "prisma validate --config prisma.config.ts",
     "prisma:migrate:dev": "prisma migrate dev --config prisma.config.ts",

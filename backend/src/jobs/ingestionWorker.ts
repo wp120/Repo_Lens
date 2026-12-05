@@ -301,6 +301,11 @@ export async function processIngestionJob(
         maxTokensPerChunk: ingestionLimits.maxTokensPerChunk,
         chunkOverlapLines: ingestionLimits.chunkOverlapLines,
       });
+      logMemory("file:chunked", {
+        branchIndexId: branchIndex.id,
+        file: file.path,
+        chunkCount: chunks.length,
+      });
 
       if (chunks.length === 0) {
         logMemory("file:skipped-empty", {
@@ -336,6 +341,13 @@ export async function processIngestionJob(
         chunkCount: fileChunks.length,
         stagedChunkIdCount: stagedChunkIds.length,
       });
+      if (global.gc) {
+        global.gc();
+        logMemory("file:gc", {
+          branchIndexId: branchIndex.id,
+          file: file.path,
+        });
+      }
     }
 
     console.info("Staged chunks for embedding", {
