@@ -831,13 +831,10 @@ export function startIngestionWorker(
       console.log(
         `Worker starting job for repoId: ${job.data.repositoryId}, branchId: ${job.data.branchIndexId}`,
       );
-      // Run the actual ingestion in a short-lived child process so native/WASM
-      // memory is fully reclaimed by the OS after each repo (important on 512MB).
-      if (deps === defaultWorkerDependencies) {
-        await runIngestionJobInChild(job.data);
-        return;
-      }
-
+      // Orchestrate ingestion in this worker process (lightweight) but run each
+      // file's fetch/chunk/stage in a short-lived child process so native/WASM
+      // memory is reclaimed by the OS after every file (critical on 512MB).
+      // This keeps at most one extra process alive at a time.
       try {
         await processIngestionJob(job.data, deps);
       } catch (error) {
