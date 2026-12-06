@@ -3,7 +3,19 @@ import { prisma } from "../database/prisma.js";
 import { closeChunkEmbeddingQueue } from "./chunkEmbeddingQueue.js";
 import type { IngestionJob } from "./ingestionQueue.js";
 import { isPermanentGitHubAuthorizationError } from "../services/githubInstallationFetch.js";
-import { processIngestionJob } from "./ingestionWorker.js";
+import { processIngestionJob, processIngestionFile } from "./ingestionWorker.js";
+import type { IndexableFileEntry } from "../services/githubIngestionLimits.js";
+
+type RunnerPayload =
+  | { kind?: "job"; job: IngestionJob }
+  | {
+      kind: "file";
+      job: IngestionJob;
+      processingToken: string;
+      commitSha: string;
+      file: IndexableFileEntry;
+      cumulativeBytesBeforeFile: number;
+    };
 
 async function readStdin(): Promise<string> {
   const chunks: Buffer[] = [];
@@ -13,18 +25,36 @@ async function readStdin(): Promise<string> {
   return Buffer.concat(chunks).toString("utf8");
 }
 
-async function main(): Promise<void> {
+async function main(): Promise<unknown> {
   const raw = (await readStdin()).trim();
   if (!raw) {
-    throw new Error("Missing ingestion job payload.");
+    throw new Error("Missing ingestion runner payload.");
   }
-  const jobData = JSON.parse(raw) as IngestionJob;
+  const payload = JSON.parse(raw) as RunnerPayload | IngestionJob;
+
+  if (typeof payload === "object" && payload !== null && "kind" in payload && payload.kind === "file") {
+    const p = payload as Extract<RunnerPayload, { kind: "file" }>;
+    const result = await processIngestionFile(
+      p.job,
+      p.processingToken,
+      p.commitSha,
+      p.file,
+      p.cumulativeBytesBeforeFile,
+    );
+    return { ok: true, ...result };
+  }
+
+  const jobData =
+    typeof payload === "object" && payload !== null && "job" in payload
+      ? (payload as { job: IngestionJob }).job
+      : (payload as IngestionJob);
   await processIngestionJob(jobData);
+  return { ok: true };
 }
 
 main()
-  .then(() => {
-    process.send?.({ ok: true });
+  .then((result) => {
+    process.send?.(result ?? { ok: true });
   })
   .catch((error: unknown) => {
     const message =
@@ -36,4 +66,6 @@ main()
   })
   .finally(async () => {
     await Promise.allSettled([closeChunkEmbeddingQueue(), prisma.$disconnect()]);
+    // Ensure the child exits so the OS reclaims native/WASM memory.
+    setTimeout(() => process.exit(process.exitCode ?? 0), 50).unref();
   });

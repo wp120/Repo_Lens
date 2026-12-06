@@ -1,4 +1,4 @@
-import { UnrecoverableError, Worker, type Job } from "bullmq";
+﻿import { UnrecoverableError, Worker, type Job } from "bullmq";
 import { fork } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
@@ -265,6 +265,9 @@ export async function processIngestionJob(
     const maxTotalBytes = ingestionLimits.indexableSourceBytes;
     let cumulativeBytes = 0;
     const stagedChunkIds: string[] = [];
+    const useFileChildProcess =
+      deps === defaultWorkerDependencies &&
+      process.env.REPOLENS_INGESTION_FILE_ISOLATION !== "0";
 
     for (const [index, file] of files.entries()) {
       logMemory("file:start", {
@@ -274,6 +277,26 @@ export async function processIngestionJob(
         index: index + 1,
         totalFiles: files.length,
       });
+
+      if (useFileChildProcess) {
+        const fileResult = await runIngestionFileInChild({
+          kind: "file",
+          job: jobData,
+          processingToken,
+          commitSha,
+          file,
+          cumulativeBytesBeforeFile: cumulativeBytes,
+        });
+        cumulativeBytes = fileResult.cumulativeBytes;
+        stagedChunkIds.push(...fileResult.chunkIds);
+        logMemory("file:child-complete", {
+          branchIndexId: branchIndex.id,
+          file: file.path,
+          chunkCount: fileResult.chunkIds.length,
+          stagedChunkIdCount: stagedChunkIds.length,
+        });
+        continue;
+      }
       if (file.size > maxFileBytes) {
         throw new Error(
           `File ${file.path} (${file.size} bytes) exceeds individual file limit (${maxFileBytes} bytes).`,
@@ -456,6 +479,130 @@ export async function processIngestionJob(
  * Maps a processing failure to the error BullMQ should see. Authorization
  * loss is non-retryable; every other failure keeps the configured backoff.
  */
+export interface IngestionFileRunnerPayload {
+  kind: "file";
+  job: IngestionJob;
+  processingToken: string;
+  commitSha: string;
+  file: import("../services/githubIngestionLimits.js").IndexableFileEntry;
+  cumulativeBytesBeforeFile: number;
+}
+
+export interface IngestionFileRunnerResult {
+  chunkIds: string[];
+  cumulativeBytes: number;
+}
+
+export async function processIngestionFile(
+  jobData: IngestionJob,
+  processingToken: string,
+  commitSha: string,
+  file: import("../services/githubIngestionLimits.js").IndexableFileEntry,
+  cumulativeBytesBeforeFile: number,
+  deps: IngestionWorkerDependencies = defaultWorkerDependencies,
+): Promise<IngestionFileRunnerResult> {
+  const branchIndex = await deps.prisma.branchIndex.findUnique({
+    where: { id: jobData.branchIndexId },
+    include: { repository: true },
+  });
+  if (!branchIndex) {
+    throw new Error(`BranchIndex ${jobData.branchIndexId} not found.`);
+  }
+  if (branchIndex.ingestionAttempt !== jobData.attempt) {
+    throw new IngestionOwnershipLostError();
+  }
+  if (!deps.chunkStore.stageChunks) {
+    throw new Error("Chunk staging is not configured for batch ingestion.");
+  }
+
+  const githubFetch = jobData.githubInstallationId
+    ? (deps.createInstallationFetcher ?? createInstallationFetch)({
+        installationId: jobData.githubInstallationId,
+        repositoryId: branchIndex.repository.githubRepoId,
+      })
+    : undefined;
+
+  const maxFileBytes = ingestionLimits.maxFileSizeBytes;
+  const maxTotalBytes = ingestionLimits.indexableSourceBytes;
+  if (file.size > maxFileBytes) {
+    throw new Error(
+      `File ${file.path} (${file.size} bytes) exceeds individual file limit (${maxFileBytes} bytes).`,
+    );
+  }
+  const cumulativeBytes = cumulativeBytesBeforeFile + file.size;
+  if (cumulativeBytes > maxTotalBytes) {
+    throw new Error(
+      `Cumulative source content exceeds limit (${maxTotalBytes} bytes).`,
+    );
+  }
+
+  logMemory("file:start", {
+    branchIndexId: branchIndex.id,
+    file: file.path,
+    fileSize: file.size,
+  });
+  const content = await deps.fetchContent(
+    branchIndex.repository.owner,
+    branchIndex.repository.name,
+    file.sha,
+    githubFetch,
+  );
+  logMemory("file:fetched", {
+    branchIndexId: branchIndex.id,
+    file: file.path,
+    contentChars: content.length,
+  });
+
+  const chunks = await deps.chunker(file.path, content, commitSha, {
+    maxChunkChars: ingestionLimits.maxChunkChars,
+    minChunkChars: ingestionLimits.minChunkChars,
+    targetChunkChars: ingestionLimits.targetChunkChars,
+    maxTokensPerChunk: ingestionLimits.maxTokensPerChunk,
+    chunkOverlapLines: ingestionLimits.chunkOverlapLines,
+  });
+  logMemory("file:chunked", {
+    branchIndexId: branchIndex.id,
+    file: file.path,
+    chunkCount: chunks.length,
+  });
+
+  if (chunks.length === 0) {
+    logMemory("file:skipped-empty", { branchIndexId: branchIndex.id, file: file.path });
+    return { chunkIds: [], cumulativeBytes };
+  }
+
+  const fileChunks: StorableCodeChunk[] = chunks.map((chunk) => ({
+    ...chunk,
+    id: stagedChunkId(branchIndex.id, jobData.attempt, chunk),
+    embedding: [],
+    branchIndexId: branchIndex.id,
+    sourceBlobSha: file.sha,
+  }));
+
+  await deps.chunkStore.stageChunks(
+    branchIndex.id,
+    jobData.attempt,
+    processingToken,
+    fileChunks,
+  );
+  const chunkIds: string[] = [];
+  for (const chunk of fileChunks) {
+    if (!chunk.id) throw new Error("Staged chunk is missing its database ID.");
+    chunkIds.push(chunk.id);
+  }
+  logMemory("file:staged", {
+    branchIndexId: branchIndex.id,
+    file: file.path,
+    chunkCount: fileChunks.length,
+    stagedChunkIdCount: chunkIds.length,
+  });
+  if (global.gc) {
+    global.gc();
+    logMemory("file:gc", { branchIndexId: branchIndex.id, file: file.path });
+  }
+  return { chunkIds, cumulativeBytes };
+}
+
 export function workerFailureError(error: unknown): Error {
   if (isPermanentGitHubAuthorizationError(error)) {
     return new UnrecoverableError(
@@ -473,6 +620,8 @@ interface IngestionRunnerResult {
   ok: boolean;
   unrecoverable?: boolean;
   message?: string;
+  chunkIds?: string[];
+  cumulativeBytes?: number;
 }
 
 function resolveIngestionRunner(): { command: string; args: string[] } {
@@ -489,15 +638,26 @@ function resolveIngestionRunner(): { command: string; args: string[] } {
   };
 }
 
-async function runIngestionJobInChild(jobData: IngestionJob): Promise<void> {
+async function runIngestionRunner(
+  payload: IngestionJob | IngestionFileRunnerPayload,
+): Promise<IngestionRunnerResult> {
   const runner = resolveIngestionRunner();
-  console.info("[ingestion-worker] spawning isolated ingestion job process", {
-    branchIndexId: jobData.branchIndexId,
-    attempt: jobData.attempt,
+  const isFile =
+    typeof payload === "object" &&
+    payload !== null &&
+    "kind" in payload &&
+    (payload as { kind?: unknown }).kind === "file";
+  const filePayload = isFile ? (payload as IngestionFileRunnerPayload) : undefined;
+
+  console.info("[ingestion-worker] spawning isolated ingestion process", {
+    kind: isFile ? "file" : "job",
+    branchIndexId: filePayload?.job.branchIndexId ?? (payload as IngestionJob).branchIndexId,
+    attempt: filePayload?.job.attempt ?? (payload as IngestionJob).attempt,
+    file: filePayload?.file.path,
     runner: path.basename(runner.args[runner.args.length - 1] ?? "unknown"),
   });
 
-  const result = await new Promise<IngestionRunnerResult>((resolve, reject) => {
+  return await new Promise<IngestionRunnerResult>((resolve, reject) => {
     const child = fork(runner.args[0], runner.args.slice(1), {
       execPath: runner.command,
       stdio: ["pipe", "inherit", "inherit", "ipc"],
@@ -537,7 +697,7 @@ async function runIngestionJobInChild(jobData: IngestionJob): Promise<void> {
       }
       reject(
         new Error(
-          `Ingestion job process exited before reporting result (code=${String(code)} signal=${String(signal)}).`,
+          `Ingestion process exited before reporting result (code=${String(code)} signal=${String(signal)}).`,
         ),
       );
     });
@@ -548,18 +708,38 @@ async function runIngestionJobInChild(jobData: IngestionJob): Promise<void> {
       child.kill("SIGTERM");
       reject(error);
     });
-    child.stdin?.end(JSON.stringify(jobData));
+    child.stdin?.end(JSON.stringify(payload));
   });
+}
 
-  if (result.ok) {
-    return;
-  }
-
+async function runIngestionJobInChild(jobData: IngestionJob): Promise<void> {
+  const result = await runIngestionRunner(jobData);
+  if (result.ok) return;
   const message = result.message?.trim() || "Repository ingestion failed.";
   if (result.unrecoverable) {
     throw new UnrecoverableError(message);
   }
   throw new Error(message);
+}
+
+async function runIngestionFileInChild(
+  payload: IngestionFileRunnerPayload,
+): Promise<IngestionFileRunnerResult> {
+  const result = await runIngestionRunner(payload);
+  if (!result.ok) {
+    const message = result.message?.trim() || "Repository ingestion failed.";
+    if (result.unrecoverable) {
+      throw new UnrecoverableError(message);
+    }
+    throw new Error(message);
+  }
+  if (typeof result.cumulativeBytes !== "number" || !Array.isArray(result.chunkIds)) {
+    throw new Error("File ingestion process exited without reporting a file result.");
+  }
+  return {
+    chunkIds: result.chunkIds,
+    cumulativeBytes: result.cumulativeBytes,
+  };
 }
 
 export async function handleIngestionJobFailure(
@@ -711,3 +891,4 @@ export async function closeIngestionWorker(): Promise<void> {
     ingestionWorker = undefined;
   }
 }
+
