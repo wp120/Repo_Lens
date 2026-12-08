@@ -536,7 +536,18 @@ export const prismaCodeChunkStore: CodeChunkStore = {
       if (owner.length === 0) {
         throw new IngestionOwnershipLostError();
       }
-      if (!owner[0].has_pending_repository_file_paths) {
+
+      const stagedRows = await tx.$queryRawUnsafe<Array<{ count: string | number | bigint }>>(
+        `SELECT count(*)::int AS count
+         FROM branch_repository_files
+         WHERE branch_index_id = $1::uuid
+           AND ingestion_attempt = $2
+           AND is_active = false`,
+        branchIndexId,
+        ingestionAttempt,
+      );
+      const hasStagedRows = Number(stagedRows[0]?.count ?? 0) > 0;
+      if (!owner[0].has_pending_repository_file_paths && !hasStagedRows) {
         throw new Error("Staged repository structure is missing.");
       }
 
@@ -583,19 +594,40 @@ export const prismaCodeChunkStore: CodeChunkStore = {
         branchIndexId,
       );
 
+      // Publish repository inventory (normalized rows preferred, JSON fallback supported).
+      await tx.$executeRawUnsafe(
+        `UPDATE branch_repository_files SET is_active = false
+         WHERE branch_index_id = $1::uuid AND is_active = true`,
+        branchIndexId,
+      );
+      await tx.$executeRawUnsafe(
+        `UPDATE branch_repository_files SET is_active = true
+         WHERE branch_index_id = $1::uuid AND ingestion_attempt = $2 AND is_active = false`,
+        branchIndexId,
+        ingestionAttempt,
+      );
+      await tx.$executeRawUnsafe(
+        `DELETE FROM branch_repository_files
+         WHERE branch_index_id = $1::uuid AND (ingestion_attempt <> $2 OR is_active = false)`,
+        branchIndexId,
+        ingestionAttempt,
+      );
+
       await tx.$executeRawUnsafe(
         `UPDATE branch_indexes
          SET status = 'ready',
              last_error = NULL,
              processing_token = NULL,
              published_commit_sha = $4,
-             repository_file_paths = pending_repository_file_paths,
+             repository_file_paths = CASE
+               WHEN jsonb_typeof(pending_repository_file_paths) = 'array' THEN pending_repository_file_paths
+               ELSE repository_file_paths
+             END,
              pending_repository_file_paths = NULL,
              updated_at = NOW()
          WHERE id = $1::uuid
            AND ingestion_attempt = $2
-           AND processing_token = $3::uuid
-           AND pending_repository_file_paths IS NOT NULL`,
+           AND processing_token = $3::uuid`,
         branchIndexId,
         ingestionAttempt,
         processingToken,
@@ -650,6 +682,14 @@ export const prismaCodeChunkStore: CodeChunkStore = {
 
       await tx.$executeRawUnsafe(
         `DELETE FROM code_chunks
+         WHERE branch_index_id = $1::uuid
+           AND ingestion_attempt = $2
+           AND is_active = false`,
+        branchIndexId,
+        ingestionAttempt,
+      );
+      await tx.$executeRawUnsafe(
+        `DELETE FROM branch_repository_files
          WHERE branch_index_id = $1::uuid
            AND ingestion_attempt = $2
            AND is_active = false`,

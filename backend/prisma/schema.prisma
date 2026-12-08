@@ -97,6 +97,7 @@ model BranchIndex {
   userAccess       UserBranchAccess[]
   ingestions       UserBranchIngestion[]
   codeChunks       CodeChunk[]
+  repositoryFiles  BranchRepositoryFile[]
   conversations    Conversation[]
 
   @@unique([repositoryId, branchName])
@@ -128,6 +129,25 @@ model UserBranchIngestion {
   @@map("user_branch_ingestions")
 }
 
+
+model BranchRepositoryFile {
+  id               String      @id @default(uuid()) @db.Uuid
+  branchIndexId    String      @map("branch_index_id") @db.Uuid
+  ingestionAttempt Int         @map("ingestion_attempt")
+  filePath         String      @map("file_path") @db.VarChar(1024)
+  blobSha          String?     @map("blob_sha") @db.VarChar(40)
+  sizeBytes        Int?        @map("size_bytes")
+  isIndexable      Boolean     @map("is_indexable")
+  isActive         Boolean     @default(false) @map("is_active")
+  createdAt        DateTime    @default(now()) @map("created_at") @db.Timestamptz(6)
+  branchIndex      BranchIndex @relation(fields: [branchIndexId], references: [id], onDelete: Cascade)
+
+  @@unique([branchIndexId, ingestionAttempt, filePath])
+  @@index([branchIndexId, ingestionAttempt])
+  @@index([branchIndexId, isActive])
+  @@index([branchIndexId, ingestionAttempt, isIndexable])
+  @@map("branch_repository_files")
+}
 model CodeChunk {
   id                 String                      @id @default(uuid()) @db.Uuid
   branchIndexId      String                      @map("branch_index_id") @db.Uuid

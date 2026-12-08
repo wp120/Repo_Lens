@@ -32,6 +32,24 @@ const DEFAULT_LIMIT = 50;
 const MAX_LIMIT = 100;
 const MAX_TREE_DEPTH = 5;
 
+async function loadActiveRepositoryFilePaths(branchIndexId: string): Promise<string[] | null> {
+  try {
+    const rows = await prisma.$queryRawUnsafe<Array<{ file_path: string }>>(
+      `SELECT file_path
+       FROM branch_repository_files
+       WHERE branch_index_id = $1::uuid AND is_active = true
+       ORDER BY file_path ASC`,
+      branchIndexId,
+    );
+    if (rows.length > 0) {
+      return rows.map((row) => row.file_path);
+    }
+  } catch {
+    // Table may not exist in older DBs; fall back to legacy JSON column.
+  }
+  return null;
+}
+
 export async function lookupRepositoryStructure(
   branchIndexId: string,
   query: RepositoryStructureQuery,
@@ -45,20 +63,23 @@ export async function lookupRepositoryStructure(
     },
   });
 
-  if (!branch || branch.repositoryFilePaths === null) {
-    return {
-      status: "unavailable",
-      message: "Repository structure is unavailable for this branch.",
-    };
+  if (!branch) {
+    return { status: "unavailable", message: "Repository structure is unavailable for this branch." };
   }
-  if (!Array.isArray(branch.repositoryFilePaths)) {
-    throw new Error("Stored repository structure is not a file path list.");
-  }
-  const filePaths = branch.repositoryFilePaths.filter(
-    (path): path is string => typeof path === "string",
-  );
-  if (filePaths.length !== branch.repositoryFilePaths.length) {
-    throw new Error("Stored repository structure contains invalid paths.");
+
+  let filePaths = await loadActiveRepositoryFilePaths(branchIndexId);
+  if (!filePaths) {
+    if (branch.repositoryFilePaths === null) {
+      return { status: "unavailable", message: "Repository structure is unavailable for this branch." };
+    }
+    if (!Array.isArray(branch.repositoryFilePaths)) {
+      throw new Error("Stored repository structure is not a file path list.");
+    }
+    const parsed = branch.repositoryFilePaths.filter((path): path is string => typeof path === "string");
+    if (parsed.length !== branch.repositoryFilePaths.length) {
+      throw new Error("Stored repository structure contains invalid paths.");
+    }
+    filePaths = parsed;
   }
 
   return formatRepositoryStructure(

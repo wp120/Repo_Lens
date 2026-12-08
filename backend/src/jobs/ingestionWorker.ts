@@ -7,12 +7,13 @@ import { fileURLToPath } from "node:url";
 import { createRedisConnection } from "../config/redis.js";
 import { ingestionLimits } from "../config/ingestionLimits.js";
 import { prisma as defaultPrisma } from "../database/prisma.js";
+import { fetchBlobContent } from "../services/githubIngestionLimits.js";
 import {
-  fetchRepositoryFiles,
-  fetchBlobContent,
-  type GitHubIngestionLimits,
-  type RepositoryFileInventory,
-} from "../services/githubIngestionLimits.js";
+  listIndexableInventory,
+  stageRepositoryInventory,
+  type InventorySummary,
+} from "../services/ingestionInventory.js";
+import { logProcessMemory } from "../services/memoryLog.js";
 import {
   createInstallationFetch,
   isPermanentGitHubAuthorizationError,
@@ -42,6 +43,7 @@ import {
 export interface IngestionWorkerDependencies {
   prisma: typeof defaultPrisma;
   chunkStore: CodeChunkStore;
+  fileIsolation?: boolean;
   enqueueBatchEmbeddings?: (job: ChunkEmbeddingJob) => Promise<void>;
   createInstallationFetcher?: (context: {
     installationId: string | bigint | number;
@@ -53,13 +55,20 @@ export interface IngestionWorkerDependencies {
     branchName: string,
     fetcher?: typeof fetch,
   ) => Promise<string>;
-  fetchTree: (
-    owner: string,
-    repo: string,
-    commitSha: string,
-    limits?: GitHubIngestionLimits,
-    fetcher?: typeof fetch,
-  ) => Promise<RepositoryFileInventory>;
+  stageInventory: (options: {
+    owner: string;
+    repository: string;
+    commitSha: string;
+    branchIndexId: string;
+    ingestionAttempt: number;
+    processingToken: string;
+    fetcher?: typeof fetch;
+    onBatch?: (summary: InventorySummary) => void;
+  }) => Promise<InventorySummary>;
+  listIndexable: (
+    branchIndexId: string,
+    ingestionAttempt: number,
+  ) => AsyncGenerator<import("../services/ingestionInventory.js").IndexableInventoryRow[]>;
   fetchContent: (
     owner: string,
     repo: string,
@@ -128,8 +137,9 @@ export const defaultWorkerDependencies: IngestionWorkerDependencies = {
   createInstallationFetcher: (context) => createInstallationFetch(context),
   resolveCommit: (owner, repo, branch, fetcher) =>
     resolveBranchCommit(owner, repo, branch, fetcher),
-  fetchTree: (owner, repo, commitSha, limits, fetcher) =>
-    fetchRepositoryFiles(owner, repo, commitSha, limits, fetcher),
+  stageInventory: (options) => stageRepositoryInventory(options),
+  listIndexable: (branchIndexId, ingestionAttempt) =>
+    listIndexableInventory(branchIndexId, ingestionAttempt),
   fetchContent: (owner, repo, blobSha, fetcher) =>
     fetchBlobContent(owner, repo, blobSha, fetcher),
   chunker: (path, content, sha, cfg) =>
@@ -138,16 +148,7 @@ export const defaultWorkerDependencies: IngestionWorkerDependencies = {
 };
 
 function logMemory(stage: string, details: Record<string, unknown> = {}): void {
-  const m = process.memoryUsage();
-  console.info("[ingestion-memory]", {
-    stage,
-    rssMb: Math.round(m.rss / 1024 / 1024),
-    heapUsedMb: Math.round(m.heapUsed / 1024 / 1024),
-    heapTotalMb: Math.round(m.heapTotal / 1024 / 1024),
-    externalMb: Math.round(m.external / 1024 / 1024),
-    arrayBuffersMb: Math.round(m.arrayBuffers / 1024 / 1024),
-    ...details,
-  });
+  logProcessMemory(stage, { component: "ingestion-worker", ...details });
 }
 
 export async function processIngestionJob(
@@ -224,201 +225,159 @@ export async function processIngestionJob(
     );
     logMemory("after:resolveCommit", { branchIndexId: branchIndex.id });
 
-    // Retrieve and validate complete file tree and limits
-    const inventory = await deps.fetchTree(
-      branchIndex.repository.owner,
-      branchIndex.repository.name,
+    // Stage complete repository inventory incrementally (bounded memory).
+    const inventory = await deps.stageInventory({
+      owner: branchIndex.repository.owner,
+      repository: branchIndex.repository.name,
       commitSha,
-      ingestionLimits,
-      githubFetch,
-    );
-    logMemory("after:fetchTree", {
       branchIndexId: branchIndex.id,
-      indexableFileCount: inventory.indexableFiles.length,
-      repositoryFilePathCount: inventory.repositoryFilePaths.length,
-    });
-    if (!deps.chunkStore.stageRepositoryFilePaths) {
-      throw new Error("Repository structure staging is not configured.");
-    }
-    await deps.chunkStore.stageRepositoryFilePaths(
-      branchIndex.id,
-      jobData.attempt,
+      ingestionAttempt: jobData.attempt,
       processingToken,
-      inventory.repositoryFilePaths,
-    );
-    logMemory("after:stageRepositoryFilePaths", {
-      branchIndexId: branchIndex.id,
+      fetcher: githubFetch,
+      onBatch: (summary) => logMemory("inventory:batch", { branchIndexId: branchIndex.id, ...summary }),
     });
-    const files = inventory.indexableFiles;
+    logMemory("after:stageInventory", {
+      branchIndexId: branchIndex.id,
+      indexableFileCount: inventory.indexableFileCount,
+      repositoryFilePathCount: inventory.repositoryFilePathCount,
+    });
 
     if (!deps.enqueueBatchEmbeddings) {
-      throw new Error(
-        "Chunk embedding enqueue function is not configured for ingestion.",
-      );
+      throw new Error("Chunk embedding enqueue function is not configured for ingestion.");
     }
     if (!deps.chunkStore.stageChunks) {
       throw new Error("Chunk staging is not configured for batch ingestion.");
     }
 
-    // Fetch eligible source files with size limits
-    const maxFileBytes = ingestionLimits.maxFileSizeBytes;
-    const maxTotalBytes = ingestionLimits.indexableSourceBytes;
     let cumulativeBytes = 0;
-    const stagedChunkIds: string[] = [];
+    let stagedChunkCount = 0;
+    let pendingBatchIds: string[] = [];
     const useFileChildProcess =
       deps === defaultWorkerDependencies &&
       process.env.REPOLENS_INGESTION_FILE_ISOLATION !== "0";
 
-    for (const [index, file] of files.entries()) {
-      logMemory("file:start", {
-        branchIndexId: branchIndex.id,
-        file: file.path,
-        fileSize: file.size,
-        index: index + 1,
-        totalFiles: files.length,
-      });
-
-      if (useFileChildProcess) {
-        const fileResult = await runIngestionFileInChild({
-          kind: "file",
-          job: jobData,
+    const flushEmbeddingBatch = async (force: boolean): Promise<void> => {
+      while (pendingBatchIds.length >= ingestionLimits.embeddingBatchSize || (force && pendingBatchIds.length > 0)) {
+        const chunkIds = pendingBatchIds.slice(0, ingestionLimits.embeddingBatchSize);
+        pendingBatchIds = pendingBatchIds.slice(chunkIds.length);
+        await deps.enqueueBatchEmbeddings!({
+          branchIndexId: branchIndex.id,
+          ingestionAttempt: jobData.attempt,
           processingToken,
           commitSha,
-          file,
-          cumulativeBytesBeforeFile: cumulativeBytes,
+          chunkIds,
         });
-        cumulativeBytes = fileResult.cumulativeBytes;
-        stagedChunkIds.push(...fileResult.chunkIds);
-        logMemory("file:child-complete", {
+        console.info("Enqueued chunk embedding batch", {
+          branchIndexId: branchIndex.id,
+          ingestionAttempt: jobData.attempt,
+          chunkCount: chunkIds.length,
+        });
+        logMemory("embedding:batch-enqueued", {
+          branchIndexId: branchIndex.id,
+          chunkCount: chunkIds.length,
+          stagedChunkCount,
+        });
+      }
+    };
+
+    let fileIndex = 0;
+    for await (const batch of deps.listIndexable(branchIndex.id, jobData.attempt)) {
+      for (const file of batch) {
+        fileIndex += 1;
+        logMemory("file:start", {
           branchIndexId: branchIndex.id,
           file: file.path,
-          chunkCount: fileResult.chunkIds.length,
-          stagedChunkIdCount: stagedChunkIds.length,
+          fileSize: file.size,
+          index: fileIndex,
+          totalFiles: inventory.indexableFileCount,
         });
-        continue;
-      }
-      if (file.size > maxFileBytes) {
-        throw new Error(
-          `File ${file.path} (${file.size} bytes) exceeds individual file limit (${maxFileBytes} bytes).`,
-        );
-      }
-      cumulativeBytes += file.size;
-      if (cumulativeBytes > maxTotalBytes) {
-        throw new Error(
-          `Cumulative source content exceeds limit (${maxTotalBytes} bytes).`,
-        );
-      }
 
-      const content = await deps.fetchContent(
-        branchIndex.repository.owner,
-        branchIndex.repository.name,
-        file.sha,
-        githubFetch,
-      );
-      logMemory("file:fetched", {
-        branchIndexId: branchIndex.id,
-        file: file.path,
-        contentChars: content.length,
-      });
-
-      const chunks = await deps.chunker(file.path, content, commitSha, {
-        maxChunkChars: ingestionLimits.maxChunkChars,
-        minChunkChars: ingestionLimits.minChunkChars,
-        targetChunkChars: ingestionLimits.targetChunkChars,
-        maxTokensPerChunk: ingestionLimits.maxTokensPerChunk,
-        chunkOverlapLines: ingestionLimits.chunkOverlapLines,
-      });
-      logMemory("file:chunked", {
-        branchIndexId: branchIndex.id,
-        file: file.path,
-        chunkCount: chunks.length,
-      });
-
-      if (chunks.length === 0) {
-        logMemory("file:skipped-empty", {
-          branchIndexId: branchIndex.id,
-          file: file.path,
-        });
-        continue;
-      }
-
-      const fileChunks: StorableCodeChunk[] = chunks.map((chunk) => ({
-        ...chunk,
-        id: stagedChunkId(branchIndex.id, jobData.attempt, chunk),
-        embedding: [],
-        branchIndexId: branchIndex.id,
-        sourceBlobSha: file.sha,
-      }));
-
-      await deps.chunkStore.stageChunks(
-        branchIndex.id,
-        jobData.attempt,
-        processingToken,
-        fileChunks,
-      );
-      for (const chunk of fileChunks) {
-        if (!chunk.id) {
-          throw new Error("Staged chunk is missing its database ID.");
+        if (useFileChildProcess) {
+          const fileResult = await runIngestionFileInChild({
+            kind: "file",
+            job: jobData,
+            processingToken,
+            commitSha,
+            file,
+            cumulativeBytesBeforeFile: cumulativeBytes,
+          });
+          cumulativeBytes = fileResult.cumulativeBytes;
+          stagedChunkCount += fileResult.chunkIds.length;
+          pendingBatchIds.push(...fileResult.chunkIds);
+          await flushEmbeddingBatch(false);
+          logMemory("file:child-complete", {
+            branchIndexId: branchIndex.id,
+            file: file.path,
+            chunkCount: fileResult.chunkIds.length,
+            stagedChunkCount,
+          });
+          continue;
         }
-        stagedChunkIds.push(chunk.id);
-      }
-      logMemory("file:staged", {
-        branchIndexId: branchIndex.id,
-        file: file.path,
-        chunkCount: fileChunks.length,
-        stagedChunkIdCount: stagedChunkIds.length,
-      });
-      if (global.gc) {
-        global.gc();
-        logMemory("file:gc", {
-          branchIndexId: branchIndex.id,
-          file: file.path,
+
+        if (file.size > ingestionLimits.maxFileSizeBytes) {
+          throw new Error(`File ${file.path} (${file.size} bytes) exceeds individual file limit (${ingestionLimits.maxFileSizeBytes} bytes).`);
+        }
+        cumulativeBytes += file.size;
+        if (cumulativeBytes > ingestionLimits.indexableSourceBytes) {
+          throw new Error(`Cumulative source content exceeds limit (${ingestionLimits.indexableSourceBytes} bytes).`);
+        }
+
+        const content = await deps.fetchContent(
+          branchIndex.repository.owner,
+          branchIndex.repository.name,
+          file.sha,
+          githubFetch,
+        );
+        logMemory("file:fetched", { branchIndexId: branchIndex.id, file: file.path, contentChars: content.length });
+
+        const chunks = await deps.chunker(file.path, content, commitSha, {
+          maxChunkChars: ingestionLimits.maxChunkChars,
+          minChunkChars: ingestionLimits.minChunkChars,
+          targetChunkChars: ingestionLimits.targetChunkChars,
+          maxTokensPerChunk: ingestionLimits.maxTokensPerChunk,
+          chunkOverlapLines: ingestionLimits.chunkOverlapLines,
         });
+        logMemory("file:chunked", { branchIndexId: branchIndex.id, file: file.path, chunkCount: chunks.length });
+
+        if (chunks.length === 0) {
+          logMemory("file:skipped-empty", { branchIndexId: branchIndex.id, file: file.path });
+          continue;
+        }
+
+        const fileChunks: StorableCodeChunk[] = chunks.map((chunk) => ({
+          ...chunk,
+          id: stagedChunkId(branchIndex.id, jobData.attempt, chunk),
+          embedding: [],
+          branchIndexId: branchIndex.id,
+          sourceBlobSha: file.sha,
+        }));
+
+        await deps.chunkStore.stageChunks(branchIndex.id, jobData.attempt, processingToken, fileChunks);
+        for (const chunk of fileChunks) {
+          if (!chunk.id) throw new Error("Staged chunk is missing its database ID.");
+          pendingBatchIds.push(chunk.id);
+        }
+        stagedChunkCount += fileChunks.length;
+        await flushEmbeddingBatch(false);
+        logMemory("file:staged", { branchIndexId: branchIndex.id, file: file.path, chunkCount: fileChunks.length, stagedChunkCount });
       }
+      // Release batch reference before next DB fetch.
     }
 
+    await flushEmbeddingBatch(true);
     console.info("Staged chunks for embedding", {
       branchIndexId: branchIndex.id,
       ingestionAttempt: jobData.attempt,
       commitSha,
-      chunkCount: stagedChunkIds.length,
+      chunkCount: stagedChunkCount,
     });
 
-    if (stagedChunkIds.length === 0) {
+    if (stagedChunkCount === 0) {
       if (!deps.chunkStore.finalizeIngestion) {
         throw new Error("Ingestion finalization is not configured.");
       }
-      await deps.chunkStore.finalizeIngestion(
-        branchIndex.id,
-        jobData.attempt,
-        processingToken,
-        commitSha,
-      );
+      await deps.chunkStore.finalizeIngestion(branchIndex.id, jobData.attempt, processingToken, commitSha);
       return;
-    }
-
-    for (
-      let start = 0;
-      start < stagedChunkIds.length;
-      start += ingestionLimits.embeddingBatchSize
-    ) {
-      const chunkIds = stagedChunkIds.slice(
-        start,
-        start + ingestionLimits.embeddingBatchSize,
-      );
-
-      await deps.enqueueBatchEmbeddings({
-        branchIndexId: branchIndex.id,
-        ingestionAttempt: jobData.attempt,
-        processingToken,
-        commitSha,
-        chunkIds,
-      });
-      console.info("Enqueued chunk embedding batch", {
-        branchIndexId: branchIndex.id,
-        ingestionAttempt: jobData.attempt,
-        chunkCount: chunkIds.length,
-      });
     }
     return;
   } catch (error) {

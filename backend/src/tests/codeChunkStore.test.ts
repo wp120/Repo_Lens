@@ -289,16 +289,19 @@ test("finalization publishes the staged repository structure in the chunk transa
 
     assert.equal(finalized, true);
     const publish = statements.find(({ query }) =>
-      query.includes("repository_file_paths = pending_repository_file_paths"),
+      query.includes("pending_repository_file_paths = NULL") && query.includes("status = 'ready'"),
     );
     assert.ok(publish);
-    assert.match(publish.query, /pending_repository_file_paths = NULL/);
+    assert.match(publish.query, /published_commit_sha = \$4/);
     assert.deepEqual(publish.values, [
       "branch-index-id",
       7,
       "processing-token",
       "0123456789abcdef0123456789abcdef01234567",
     ]);
+    // Inventory rows are promoted/cleaned in the same transaction.
+    assert.ok(statements.some(({ query }) => query.includes("UPDATE branch_repository_files SET is_active = true")));
+    assert.ok(statements.some(({ query }) => query.includes("DELETE FROM branch_repository_files")));
   } finally {
     if (originalDescriptor) {
       Object.defineProperty(prisma, "$transaction", originalDescriptor);

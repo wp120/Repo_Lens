@@ -17,11 +17,13 @@ import {
   closeOAuthRedis,
   connectOAuthRedis,
 } from "./services/githubOAuthRedis.js";
+import { logProcessMemory } from "./services/memoryLog.js";
 
 const port = Number(process.env.PORT ?? 3001);
 
 await sessionRedis.connect();
 await connectOAuthRedis();
+logProcessMemory("process:start", { component: "main-process" });
 startIngestionWorker();
 startChunkEmbeddingWorker();
 const server = app.listen(port, () => {

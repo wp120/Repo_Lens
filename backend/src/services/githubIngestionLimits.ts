@@ -249,7 +249,8 @@ export async function checkGitHubIngestionLimits(
     );
   }
 
-  await fetchIndexableFiles(owner, repository, commitSha, limits, fetcher);
+  // Full tree traversal/file-count/source-size validation is performed during
+  // ingestion while staging inventory incrementally (single bounded-memory pass).
 }
 
 export async function fetchIndexableFiles(

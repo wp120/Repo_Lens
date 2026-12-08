@@ -158,7 +158,7 @@ test("surfaces database failures and records queue failures for diagnosis", asyn
   assert.match(store.lastError ?? "", /redis unavailable/);
 });
 
-test("rejects repositories that exceed repository size, file count, or source size limits", async () => {
+test("preflight rejects repositories that exceed repository size limit", async () => {
   await assert.rejects(
     checkLimitsWith([
       { type: "repo", body: { size: 11 } },
@@ -167,44 +167,29 @@ test("rejects repositories that exceed repository size, file count, or source si
     (error: unknown) =>
       error instanceof Error && error.message.includes("repository size limit"),
   );
-  await assert.rejects(
-    checkLimitsWith([
-      { type: "repo", body: { size: 1 } },
-      ...validMetadataResponses([
-        { type: "blob", path: "src/a.ts", size: 1 },
-        { type: "blob", path: "src/b.py", size: 1 },
-        { type: "blob", path: "src/c.go", size: 1 },
-      ]),
-    ]),
-    (error: unknown) =>
-      error instanceof Error && error.message.includes("file count"),
-  );
-  await assert.rejects(
-    checkLimitsWith([
-      { type: "repo", body: { size: 1 } },
-      ...validMetadataResponses([
-        { type: "blob", path: "src/a.ts", size: 80 },
-        { type: "blob", path: "src/b.py", size: 30 },
-      ]),
-    ]),
-    (error: unknown) =>
-      error instanceof Error && error.message.includes("source size limit"),
-  );
 });
 
-test("fails safely when GitHub tree is truncated or size metadata is missing", async () => {
-  await assert.rejects(
-    checkLimitsWith([
-      { type: "repo", body: { size: 1 } },
-      { type: "branch" },
-      { type: "tree", body: { truncated: true, tree: [] } },
-    ]),
-    /incomplete branch file listing/,
-  );
+test("preflight fails safely when size or branch metadata is missing/invalid", async () => {
   await assert.rejects(
     checkLimitsWith([{ type: "repo", body: {} }, ...validMetadataResponses()]),
     /did not provide repository size information/,
   );
+  await assert.rejects(
+    checkLimitsWith([
+      { type: "repo", body: { size: 1 } },
+      { type: "branch", body: { commit: {} } },
+    ]),
+    /did not provide complete branch metadata/,
+  );
+});
+
+test("preflight does not traverse the full tree (inventory is staged during ingestion)", async () => {
+  let treeFetches = 0;
+  await checkLimitsWith([
+    { type: "repo", body: { size: 1 } },
+    { type: "branch" },
+  ], () => { treeFetches += 1; });
+  assert.equal(treeFetches, 0);
 });
 
 function fakeDependencies(
@@ -309,6 +294,7 @@ class FakeIngestionStore implements IngestionStore {
 
 async function checkLimitsWith(
   responses: Array<{ type: string; body?: unknown }>,
+  onUnexpected?: (url: string) => void,
 ): Promise<void> {
   const nextResponses = [...responses];
   await checkGitHubIngestionLimits(
@@ -316,11 +302,14 @@ async function checkLimitsWith(
     "repository",
     "main",
     limits,
-    async () => {
+    async (input) => {
       const next = nextResponses.shift();
-      if (!next) throw new Error("Unexpected GitHub request.");
+      if (!next) {
+        onUnexpected?.(String(input));
+        throw new Error(`Unexpected GitHub request: ${String(input)}`);
+      }
       if (next.type === "branch") {
-        return jsonResponse({ commit: { sha: "a".repeat(40) } });
+        return jsonResponse(next.body ?? { commit: { sha: "a".repeat(40) } });
       }
       if (next.type === "tree") return jsonResponse(next.body);
       return jsonResponse(next.body);

@@ -1,6 +1,7 @@
 import { Worker, type Job } from "bullmq";
 import { randomUUID } from "node:crypto";
 import { createRedisConnection } from "../config/redis.js";
+import { logProcessMemory } from "../services/memoryLog.js";
 import { prisma as defaultPrisma } from "../database/prisma.js";
 import { buildChunkEmbeddingText } from "../services/embeddingContext.js";
 import {
@@ -75,6 +76,7 @@ export async function processChunkEmbeddingJob(
   jobData: ChunkEmbeddingJob,
   deps: ChunkEmbeddingWorkerDependencies = defaultChunkEmbeddingDependencies,
 ): Promise<void> {
+  logProcessMemory("embedding:job:start", { component: "chunk-embedding-worker", branchIndexId: jobData.branchIndexId, attempt: jobData.ingestionAttempt, chunkCount: jobData.chunkIds.length });
   const batchExecutionToken = randomUUID();
   const logContext = {
     branchIndexId: jobData.branchIndexId,

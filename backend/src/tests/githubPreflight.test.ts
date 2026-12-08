@@ -2,10 +2,63 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   isIndexableSourceFile,
-  fetchIndexableFiles,
-  fetchRepositoryFiles,
   type GitHubIngestionLimits,
 } from "../services/githubIngestionLimits.js";
+import {
+  stageRepositoryInventory,
+  listIndexableInventory,
+  type InventoryDb,
+} from "../services/ingestionInventory.js";
+
+function fakeDb() {
+  const inserted: any[] = [];
+  let pendingMarker: any = null;
+  const db: InventoryDb = {
+    async $executeRawUnsafe(query: string, ...values: unknown[]) {
+      if (query.includes("DELETE FROM branch_repository_files")) return 0;
+      if (query.includes("UPDATE branch_indexes")) {
+        pendingMarker = values[3];
+        return 1;
+      }
+      return 0;
+    },
+    async $queryRawUnsafe<T = unknown>(query: string, ...values: unknown[]): Promise<T> {
+      if (query.includes("INSERT INTO branch_repository_files")) {
+        // values: [branchIndexId, attempt, token, (id,filePath,blobSha,sizeBytes,isIndexable) x N]
+        const returning: any[] = [];
+        for (let i = 3; i < values.length; i += 5) {
+          const row = {
+            id: values[i],
+            filePath: values[i + 1],
+            blobSha: values[i + 2],
+            sizeBytes: values[i + 3],
+            isIndexable: values[i + 4],
+          };
+          if (!inserted.some((r) => r.filePath === row.filePath)) {
+            inserted.push(row);
+            returning.push({ is_indexable: row.isIndexable, size_bytes: row.sizeBytes });
+          }
+        }
+        return returning as T;
+      }
+      if (query.includes("SELECT id FROM branch_indexes")) return [{ id: "branch" }] as T;
+      if (query.includes("FROM branch_repository_files")) {
+        // listIndexableInventory query: values = [branchIndexId, attempt, batchSize, offset]
+        const limit = Number(values[2] ?? 200);
+        const offset = Number(values[3] ?? 0);
+        const rows = inserted
+          .filter((r) => r.isIndexable)
+          .sort((a, b) => String(a.filePath).localeCompare(String(b.filePath)))
+          .slice(offset, offset + limit)
+          .map((r) => ({ file_path: r.filePath, blob_sha: r.blobSha, size_bytes: r.sizeBytes }));
+        return rows as T;
+      }
+      return [] as T;
+    },
+  };
+  return { db, inserted, getPendingMarker: () => pendingMarker };
+}
+
 
 test("isIndexableSourceFile filters out excluded directories, binaries, and lockfiles", () => {
   // Eligible source files
@@ -36,38 +89,78 @@ test("isIndexableSourceFile filters out excluded directories, binaries, and lock
   assert.equal(isIndexableSourceFile("document.pdf"), false);
 });
 
-test("fetchIndexableFiles rejects when an individual file exceeds maxFileSizeBytes", async () => {
+test("stageRepositoryInventory rejects when an individual file exceeds maxFileSizeBytes", async () => {
   const limits: GitHubIngestionLimits = {
     repositorySizeKb: 1000,
     indexableFileCount: 100,
     indexableSourceBytes: 100000,
-    maxFileSizeBytes: 50, // 50 bytes limit
+    maxFileSizeBytes: 100, // Strict 100 bytes
   };
 
-  const fakeFetcher: typeof fetch = async (url) => {
-    const urlStr = url.toString();
-    if (urlStr.includes("/git/trees/")) {
-      return new Response(
-        JSON.stringify({
-          truncated: false,
-          tree: [
-            { type: "blob", path: "src/normal.ts", size: 30, sha: "sha1" },
-            { type: "blob", path: "src/huge.ts", size: 100, sha: "sha2" }, // 100 > 50
-          ],
-        }),
-        { status: 200 },
-      );
-    }
-    return new Response("Not found", { status: 404 });
+  const fakeFetcher: typeof fetch = async () => {
+    return new Response(
+      JSON.stringify({
+        truncated: false,
+        tree: [{ type: "blob", path: "large.ts", size: 150, sha: "sha-large" }],
+      }),
+      { status: 200 },
+    );
   };
 
+  const { db } = fakeDb();
   await assert.rejects(
-    fetchIndexableFiles("owner", "repo", "a".repeat(40), limits, fakeFetcher),
-    /individual file size limit/,
+    stageRepositoryInventory({
+      owner: "owner",
+      repository: "repo",
+      commitSha: "a".repeat(40),
+      branchIndexId: "branch-1",
+      ingestionAttempt: 1,
+      processingToken: "tok",
+      limits,
+      fetcher: fakeFetcher,
+      db,
+    }),
   );
 });
 
-test("fetchIndexableFiles falls back to non-recursive traversal when tree is truncated", async () => {
+test("stageRepositoryInventory rejects when cumulative source size exceeds indexableSourceBytes", async () => {
+  const limits: GitHubIngestionLimits = {
+    repositorySizeKb: 1000,
+    indexableFileCount: 100,
+    indexableSourceBytes: 100,
+    maxFileSizeBytes: 1000,
+  };
+
+  const fakeFetcher: typeof fetch = async () => {
+    return new Response(
+      JSON.stringify({
+        truncated: false,
+        tree: [
+          { type: "blob", path: "file1.ts", size: 60, sha: "sha-1" },
+          { type: "blob", path: "file2.ts", size: 60, sha: "sha-2" },
+        ],
+      }),
+      { status: 200 },
+    );
+  };
+
+  const { db } = fakeDb();
+  await assert.rejects(
+    stageRepositoryInventory({
+      owner: "owner",
+      repository: "repo",
+      commitSha: "b".repeat(40),
+      branchIndexId: "branch-1",
+      ingestionAttempt: 1,
+      processingToken: "tok",
+      limits,
+      fetcher: fakeFetcher,
+      db,
+    }),
+  );
+});
+
+test("stageRepositoryInventory traverses nested directories non-recursively and persists complete inventory incrementally", async () => {
   const limits: GitHubIngestionLimits = {
     repositorySizeKb: 1000,
     indexableFileCount: 100,
@@ -77,161 +170,122 @@ test("fetchIndexableFiles falls back to non-recursive traversal when tree is tru
 
   const rootSha = "a".repeat(40);
   const srcSha = "b".repeat(40);
-  const modulesSha = "d".repeat(40);
+  const nestedSha = "c".repeat(40);
+  const calls: string[] = [];
 
   const fakeFetcher: typeof fetch = async (url) => {
     const urlStr = url.toString();
-
-    // First recursive call is truncated
-    if (urlStr.includes("recursive=1")) {
-      return new Response(
-        JSON.stringify({
-          truncated: true,
-          tree: [],
-        }),
-        { status: 200 },
-      );
+    calls.push(urlStr);
+    if (urlStr.endsWith(`/git/trees/${rootSha}`)) {
+      return new Response(JSON.stringify({
+        truncated: false,
+        tree: [
+          { type: "tree", path: "src", sha: srcSha },
+          { type: "blob", path: "README.md", size: 40, sha: "sha-readme" },
+          { type: "blob", path: "package-lock.json", size: 40, sha: "sha-lock" },
+          { type: "blob", path: "assets/logo.png", size: 20, sha: "sha-img" },
+        ],
+      }), { status: 200 });
     }
-
-    // Root directory non-recursive call
-    if (urlStr.includes(`/git/trees/${rootSha}`)) {
-      return new Response(
-        JSON.stringify({
-          truncated: false,
-          tree: [
-            { type: "tree", path: "src", sha: srcSha },
-            { type: "blob", path: "README.md", size: 40, sha: "sha-readme" },
-            { type: "tree", path: "node_modules", sha: modulesSha },
-          ],
-        }),
-        { status: 200 },
-      );
+    if (urlStr.endsWith(`/git/trees/${srcSha}`)) {
+      return new Response(JSON.stringify({
+        truncated: false,
+        tree: [
+          { type: "tree", path: "utils", sha: nestedSha },
+          { type: "blob", path: "index.ts", size: 60, sha: "sha-index" },
+        ],
+      }), { status: 200 });
     }
-
-    // src directory non-recursive call
-    if (urlStr.includes(`/git/trees/${srcSha}`)) {
-      return new Response(
-        JSON.stringify({
-          truncated: false,
-          tree: [
-            { type: "blob", path: "index.ts", size: 60, sha: "sha-index" },
-          ],
-        }),
-        { status: 200 },
-      );
+    if (urlStr.endsWith(`/git/trees/${nestedSha}`)) {
+      return new Response(JSON.stringify({
+        truncated: false,
+        tree: [
+          { type: "blob", path: "helper.ts", size: 30, sha: "sha-helper" },
+          { type: "commit", path: "vendor-submodule", sha: "sha-sub" }, // ignored
+        ],
+      }), { status: 200 });
     }
-    if (urlStr.includes(`/git/trees/${modulesSha}`)) {
-      return new Response(
-        JSON.stringify({
-          truncated: false,
-          tree: [
-            { type: "blob", path: "index.js", size: 12, sha: "sha-module" },
-          ],
-        }),
-        { status: 200 },
-      );
-    }
-
     return new Response("Not found", { status: 404 });
   };
 
-  const files = await fetchIndexableFiles(
-    "owner",
-    "repo",
-    rootSha,
+  const { db, inserted, getPendingMarker } = fakeDb();
+  const batches: number[] = [];
+  const summary = await stageRepositoryInventory({
+    owner: "owner",
+    repository: "repo",
+    commitSha: rootSha,
+    branchIndexId: "branch-1",
+    ingestionAttempt: 2,
+    processingToken: "tok",
     limits,
-    fakeFetcher,
-  );
+    fetcher: fakeFetcher,
+    onBatch: (s) => batches.push(s.repositoryFilePathCount),
+    db,
+  });
 
-  assert.equal(files.length, 2);
-  assert.deepEqual(
-    files.map((f) => f.path).sort(),
-    ["README.md", "src/index.ts"].sort(),
-  );
-  assert.equal(files.find((f) => f.path === "README.md")?.size, 40);
-  assert.equal(files.find((f) => f.path === "src/index.ts")?.size, 60);
-  const inventory = await fetchRepositoryFiles(
-    "owner",
-    "repo",
-    rootSha,
-    limits,
-    fakeFetcher,
-  );
-  assert.deepEqual(
-    inventory.repositoryFilePaths.sort(),
-    ["README.md", "node_modules/index.js", "src/index.ts"].sort(),
-  );
-  assert.deepEqual(
-    inventory.indexableFiles.map((file) => file.path).sort(),
-    ["README.md", "src/index.ts"].sort(),
-  );
-});
+  // No recursive=1 calls
+  assert.equal(calls.some((c) => c.includes("recursive=1")), false);
+  assert.equal(calls.filter((c) => c.includes("/git/trees/")).length, 3);
 
-test("fetchRepositoryFiles includes all blobs from a complete recursive Git tree", async () => {
-  const limits: GitHubIngestionLimits = {
-    repositorySizeKb: 1000,
-    indexableFileCount: 100,
-    indexableSourceBytes: 100000,
-    maxFileSizeBytes: 10000,
-  };
-  const fakeFetcher: typeof fetch = async (url) => {
-    assert.match(url.toString(), /recursive=1/);
-    return new Response(
-      JSON.stringify({
-        truncated: false,
-        tree: [
-          { type: "blob", path: "src/main.ts", size: 20, sha: "source" },
-          { type: "blob", path: "assets/logo.png", size: 30, sha: "image" },
-          { type: "blob", path: "package-lock.json", size: 40, sha: "lock" },
-          { type: "tree", path: "src", sha: "tree" },
-        ],
-      }),
-      { status: 200 },
-    );
-  };
-
-  const inventory = await fetchRepositoryFiles(
-    "owner",
-    "repo",
-    "a".repeat(40),
-    limits,
-    fakeFetcher,
-  );
-  assert.deepEqual(inventory.repositoryFilePaths, [
-    "src/main.ts",
+  // Complete inventory persisted (includes non-indexable blobs; excludes tree/submodule)
+  assert.deepEqual(inserted.map((r) => r.filePath).sort(), [
+    "README.md",
     "assets/logo.png",
     "package-lock.json",
-  ]);
-  assert.deepEqual(inventory.indexableFiles.map((file) => file.path), [
-    "src/main.ts",
-  ]);
+    "src/index.ts",
+    "src/utils/helper.ts",
+  ].sort());
+  // No duplicates
+  assert.equal(new Set(inserted.map((r) => r.filePath)).size, inserted.length);
+
+  const indexable = inserted.filter((r) => r.isIndexable).map((r) => r.filePath).sort();
+  assert.deepEqual(indexable, ["README.md", "src/index.ts", "src/utils/helper.ts"].sort());
+
+  assert.deepEqual(summary, {
+    repositoryFilePathCount: 5,
+    indexableFileCount: 3,
+    indexableSourceBytes: 130,
+  });
+  assert.ok(batches.length >= 1);
+  assert.ok(getPendingMarker());
 });
 
-test("fetchIndexableFiles fails safely when non-recursive traversal is also truncated", async () => {
+test("stageRepositoryInventory fails safely when a non-recursive tree response is truncated", async () => {
   const limits: GitHubIngestionLimits = {
     repositorySizeKb: 1000,
     indexableFileCount: 100,
     indexableSourceBytes: 100000,
     maxFileSizeBytes: 10000,
   };
+  const rootSha = "d".repeat(40);
+  const fakeFetcher: typeof fetch = async () => new Response(JSON.stringify({ truncated: true, tree: [] }), { status: 200 });
+  const { db } = fakeDb();
+  await assert.rejects(
+    stageRepositoryInventory({ owner: "o", repository: "r", commitSha: rootSha, branchIndexId: "b", ingestionAttempt: 1, processingToken: "t", limits, fetcher: fakeFetcher, db }),
+  );
+});
 
-  const rootSha = "c".repeat(40);
-
-  const fakeFetcher: typeof fetch = async (url) => {
-    const urlStr = url.toString();
-    if (urlStr.includes("recursive=1")) {
-      return new Response(JSON.stringify({ truncated: true, tree: [] }), {
-        status: 200,
-      });
-    }
-    // Subtree is also truncated
-    return new Response(JSON.stringify({ truncated: true, tree: [] }), {
-      status: 200,
-    });
+test("listIndexableInventory yields staged indexable rows in batches", async () => {
+  const db: InventoryDb = {
+    async $executeRawUnsafe() { return 0; },
+    async $queryRawUnsafe<T = unknown>(_q: string, ...values: unknown[]): Promise<T> {
+      const limit = Number(values[2]);
+      const offset = Number(values[3]);
+      const all = [
+        { file_path: "a.ts", blob_sha: "1", size_bytes: 1 },
+        { file_path: "b.ts", blob_sha: "2", size_bytes: 2 },
+        { file_path: "c.ts", blob_sha: "3", size_bytes: 3 },
+      ];
+      return all.slice(offset, offset + limit) as T;
+    },
   };
 
-  await assert.rejects(
-    fetchIndexableFiles("owner", "repo", rootSha, limits, fakeFetcher),
-    /incomplete branch file listing/,
-  );
+  const batches: Array<Array<{ path: string; size: number; sha: string }>> = [];
+  for await (const batch of listIndexableInventory("branch", 1, 2, db)) {
+    batches.push(batch);
+  }
+  assert.deepEqual(batches, [
+    [{ path: "a.ts", size: 1, sha: "1" }, { path: "b.ts", size: 2, sha: "2" }],
+    [{ path: "c.ts", size: 3, sha: "3" }],
+  ]);
 });

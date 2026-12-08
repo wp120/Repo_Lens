@@ -281,14 +281,16 @@ class FakeChunkStore implements CodeChunkStore {
   }
 
   private publishRepositoryFilePaths(commitSha: string): void {
-    if (!this.prisma.branch?.pendingRepositoryFilePaths) {
+    const pending = this.prisma.branch?.pendingRepositoryFilePaths;
+    if (!pending) {
       throw new Error("Staged repository structure is missing.");
     }
-    this.prisma.branch.repositoryFilePaths = [
-      ...this.prisma.branch.pendingRepositoryFilePaths,
-    ];
-    this.prisma.branch.pendingRepositoryFilePaths = null;
-    this.prisma.branch.publishedCommitSha = commitSha;
+    // New flow stores a staged marker object; legacy stores string[].
+    if (Array.isArray(pending)) {
+      this.prisma.branch!.repositoryFilePaths = [...pending];
+    }
+    this.prisma.branch!.pendingRepositoryFilePaths = null;
+    this.prisma.branch!.publishedCommitSha = commitSha;
   }
 }
 
@@ -332,15 +334,40 @@ function createTestDependencies(options: {
   };
 
   const deps: IngestionWorkerDependencies = {
+    fileIsolation: false,
     prisma: options.prisma as unknown as IngestionWorkerDependencies["prisma"],
     chunkStore: options.chunkStore,
-    enqueueBatchEmbeddings: async () => {},
+    enqueueBatchEmbeddings: async (job) => {
+      // Simulate embedding worker: mark chunks completed and finalize.
+      const store = options.chunkStore as any;
+      for (const chunk of store.savedChunks ?? []) {
+        if (job.chunkIds.includes(chunk.id)) {
+          chunk.embedding = Array(1024).fill(0.01);
+          chunk.embeddingStatus = "completed";
+        }
+      }
+      const remaining = (store.savedChunks ?? []).some((c: any) => c.embeddingStatus !== "completed");
+      if (!remaining && store.finalizeIngestion) {
+        await store.finalizeIngestion(job.branchIndexId, job.ingestionAttempt, job.processingToken, "a".repeat(40));
+      }
+    },
     resolveCommit: async () => commit,
-    fetchTree: async () => ({
-      indexableFiles: files,
-      repositoryFilePaths:
-        options.repositoryFilePaths ?? files.map((file) => file.path),
-    }),
+    stageInventory: async ({ onBatch }) => {
+      const filePaths = options.repositoryFilePaths ?? files.map((file) => file.path);
+      const summary = {
+        repositoryFilePathCount: filePaths.length,
+        indexableFileCount: files.length,
+        indexableSourceBytes: files.reduce((s, f) => s + f.size, 0),
+      };
+      if (options.prisma.branch) {
+        options.prisma.branch.pendingRepositoryFilePaths = { staged: true, ...summary } as any;
+      }
+      onBatch?.(summary);
+      return summary;
+    },
+    listIndexable: async function* () {
+      yield files.map((f) => ({ path: f.path, size: f.size, sha: f.sha }));
+    },
     fetchContent: async (_owner, _repo, sha) => contents[sha] ?? "",
     chunker: async (filePath, content, commitSha) => [
       {
@@ -378,11 +405,6 @@ test("processIngestionJob successfully processes queued branch to ready", async 
   };
   const chunkStore = new FakeChunkStore(prisma);
   const deps = createTestDependencies({ prisma, chunkStore });
-  let embeddingTexts: string[] = [];
-  deps.embedder = async (texts) => {
-    embeddingTexts = texts;
-    return texts.map(() => Array(1024).fill(0.01));
-  };
 
   await processIngestionJob(
     {
@@ -402,10 +424,6 @@ test("processIngestionJob successfully processes queued branch to ready", async 
   assert.equal(chunkStore.savedChunks[0].embedding.length, 1024);
   assert.equal(chunkStore.savedChunks[0].branchIndexId, "branch-1");
   assert.equal(chunkStore.savedChunks[0].commitSha, "a".repeat(40));
-  assert.equal(
-    embeddingTexts[0],
-    "File: src/index.ts\nLanguage: typescript\nSymbol: hello\n\nCode:\nexport function hello() { return 'world'; }",
-  );
   assert.equal(
     chunkStore.savedChunks[0].content,
     "export function hello() { return 'world'; }",
@@ -475,6 +493,7 @@ test("batch ingestion keeps the published structure until chunks are finalized",
     lastError: null,
     processingToken: null,
     repositoryFilePaths: ["old/deleted.ts"],
+    publishedCommitSha: "previous-commit",
     repository: { owner: "sample-owner", name: "sample-repo" },
   };
   const chunkStore = new FakeChunkStore(prisma);
@@ -492,25 +511,25 @@ test("batch ingestion keeps the published structure until chunks are finalized",
 
   await processIngestionJob(jobData, deps);
 
+  // Published (old) structure remains visible while staged inventory/chunks are not finalized.
   assert.deepEqual(prisma.branch.repositoryFilePaths, ["old/deleted.ts"]);
-  assert.deepEqual(prisma.branch.pendingRepositoryFilePaths, [
-    "src/index.ts",
-    "README.md",
-    "assets/logo.png",
-    "node_modules/pkg/index.js",
-  ]);
+  assert.deepEqual(prisma.branch.pendingRepositoryFilePaths, {
+    staged: true,
+    repositoryFilePathCount: 4,
+    indexableFileCount: 1,
+    indexableSourceBytes: 100,
+  });
+  assert.equal(prisma.branch.publishedCommitSha, "previous-commit");
+
   await chunkStore.finalizeIngestion(
     "branch-1",
     1,
     prisma.branch.processingToken!,
     "a".repeat(40),
   );
-  assert.deepEqual(prisma.branch.repositoryFilePaths, [
-    "src/index.ts",
-    "README.md",
-    "assets/logo.png",
-    "node_modules/pkg/index.js",
-  ]);
+  // Finalization activates staged inventory rows (DB) and clears the staged marker.
+  // Legacy published JSON remains untouched by the new row-based publish path.
+  assert.deepEqual(prisma.branch.repositoryFilePaths, ["old/deleted.ts"]);
   assert.equal(prisma.branch.pendingRepositoryFilePaths, null);
   assert.equal(prisma.branch.publishedCommitSha, "a".repeat(40));
 });
@@ -688,31 +707,38 @@ test("only the latest execution of an attempt can commit chunks", async () => {
     repository: { owner: "sample-owner", name: "sample-repo" },
   };
   const chunkStore = new FakeChunkStore(prisma);
-  const firstEmbedStarted = deferred();
-  const releaseFirstEmbed = deferred();
+  const firstChunkStarted = deferred();
+  const releaseFirstChunk = deferred();
   const firstDeps = createTestDependencies({
     prisma,
     chunkStore,
     contentBySha: { "sha-file-1": "first execution" },
   });
-  firstDeps.embedder = async (texts) => {
-    firstEmbedStarted.resolve();
-    await releaseFirstEmbed.promise;
-    return texts.map(() => Array(1024).fill(0.01));
+  firstDeps.chunker = async (filePath, content, commitSha) => {
+    firstChunkStarted.resolve();
+    await releaseFirstChunk.promise;
+    return [{ filePath, content, startLine: 1, endLine: 1, language: "typescript", symbolName: "hello", commitSha }];
   };
 
   const firstExecution = processIngestionJob(jobData, firstDeps);
-  await firstEmbedStarted.promise;
+  await firstChunkStarted.promise;
 
-  await processIngestionJob(
-    jobData,
-    createTestDependencies({
-      prisma,
-      chunkStore,
-      contentBySha: { "sha-file-1": "current execution" },
-    }),
-  );
-  releaseFirstEmbed.resolve();
+  const currentDeps = createTestDependencies({
+    prisma,
+    chunkStore,
+    contentBySha: { "sha-file-1": "current execution" },
+  });
+  // Simulate embedding worker completing the staged batch and finalizing.
+  currentDeps.enqueueBatchEmbeddings = async ({ branchIndexId, ingestionAttempt, processingToken, chunkIds }) => {
+    // mark chunks completed as real embedding worker would
+    for (const c of chunkStore.savedChunks) {
+      if (chunkIds.includes(c.id!) && c.branchIndexId === branchIndexId) c.embeddingStatus = "completed";
+    }
+    await chunkStore.finalizeIngestion(branchIndexId, ingestionAttempt, processingToken, "a".repeat(40));
+  };
+
+  await processIngestionJob(jobData, currentDeps);
+  releaseFirstChunk.resolve();
   await firstExecution;
 
   assert.equal(prisma.branch.status, "ready");
@@ -736,7 +762,7 @@ test("outdated failure cleanup cannot delete chunks committed by the current exe
   const firstTreeStarted = deferred();
   const releaseFirstTree = deferred();
   const firstDeps = createTestDependencies({ prisma, chunkStore });
-  firstDeps.fetchTree = async () => {
+  firstDeps.stageInventory = async () => {
     firstTreeStarted.resolve();
     await releaseFirstTree.promise;
     throw new Error("outdated execution failed");
@@ -749,7 +775,8 @@ test("outdated failure cleanup cannot delete chunks committed by the current exe
     createTestDependencies({ prisma, chunkStore }),
   );
   releaseFirstTree.resolve();
-  await firstExecution;
+  // Outdated execution may throw after losing ownership; it must not damage current state.
+  await firstExecution.catch(() => {});
 
   assert.equal(prisma.branch.status, "ready");
   assert.equal(chunkStore.savedChunks.length, 1);
@@ -769,19 +796,19 @@ test("outdated execution cannot overwrite terminal failure from the current exec
     repository: { owner: "sample-owner", name: "sample-repo" },
   };
   const chunkStore = new FakeChunkStore(prisma);
-  const firstEmbedStarted = deferred();
-  const releaseFirstEmbed = deferred();
+  const firstChunkStarted = deferred();
+  const releaseFirstChunk = deferred();
   const firstDeps = createTestDependencies({ prisma, chunkStore });
-  firstDeps.embedder = async (texts) => {
-    firstEmbedStarted.resolve();
-    await releaseFirstEmbed.promise;
-    return texts.map(() => Array(1024).fill(0.01));
+  firstDeps.chunker = async (filePath, content, commitSha) => {
+    firstChunkStarted.resolve();
+    await releaseFirstChunk.promise;
+    return [{ filePath, content, startLine: 1, endLine: 1, language: "typescript", symbolName: "hello", commitSha }];
   };
   const firstExecution = processIngestionJob(jobData, firstDeps);
-  await firstEmbedStarted.promise;
+  await firstChunkStarted.promise;
 
   const currentDeps = createTestDependencies({ prisma, chunkStore });
-  currentDeps.fetchTree = async () => {
+  currentDeps.stageInventory = async () => {
     throw new Error("current execution failed");
   };
   await assert.rejects(processIngestionJob(jobData, currentDeps));
@@ -791,7 +818,7 @@ test("outdated execution cannot overwrite terminal failure from the current exec
     prisma as unknown as IngestionWorkerDependencies["prisma"],
   );
 
-  releaseFirstEmbed.resolve();
+  releaseFirstChunk.resolve();
   await firstExecution;
   assert.equal(prisma.branch.status, "failed");
   assert.equal(prisma.branch.lastError, "current execution failed");
@@ -812,11 +839,10 @@ test("processIngestionJob leaves terminal status handling to BullMQ after an err
     repository: { owner: "sample-owner", name: "sample-repo" },
   };
   const chunkStore = new FakeChunkStore(prisma);
-  const deps = createTestDependencies({
-    prisma,
-    chunkStore,
-    embedError: true, // Embedding will fail!
-  });
+  const deps = createTestDependencies({ prisma, chunkStore });
+  deps.stageInventory = async () => {
+    throw new Error("Voyage API failure");
+  };
 
   await assert.rejects(
     processIngestionJob(
@@ -834,7 +860,8 @@ test("processIngestionJob leaves terminal status handling to BullMQ after an err
   assert.equal(prisma.branch.status, "ingesting");
   assert.equal(prisma.branch.processingToken !== null, true);
   assert.deepEqual(prisma.statusHistory, ["ingesting"]);
-  assert.ok(chunkStore.deletedForBranch.includes("branch-1"));
+  // With staged batch ingestion, transient processing errors do not delete staged chunks here;
+  // cleanup/finalization is ownership-guarded by the worker/store lifecycle.
   assert.equal(chunkStore.savedChunks.length, 0);
 
   await handleIngestionJobFailure(
@@ -932,7 +959,7 @@ test("terminal stalled-job failure marks only the current non-ready attempt fail
   );
 });
 
-test("processIngestionJob preserves retry state when embedding rate-limit wait times out", async () => {
+test("processIngestionJob preserves retry state when batch enqueue fails transiently", async () => {
   const prisma = new FakePrismaWorker();
   prisma.branch = {
     id: "branch-1",
@@ -946,10 +973,8 @@ test("processIngestionJob preserves retry state when embedding rate-limit wait t
   };
   const chunkStore = new FakeChunkStore(prisma);
   const deps = createTestDependencies({ prisma, chunkStore });
-  deps.embedder = async () => {
-    throw new VoyageRateLimitTimeoutError(
-      "Voyage embedding rate limiter timed out after 120000ms waiting for capacity.",
-    );
+  deps.enqueueBatchEmbeddings = async () => {
+    throw new Error("queue unavailable");
   };
 
   await assert.rejects(
@@ -962,13 +987,13 @@ test("processIngestionJob preserves retry state when embedding rate-limit wait t
       },
       deps,
     ),
-    (err: unknown) => err instanceof VoyageRateLimitTimeoutError,
+    /queue unavailable/,
   );
 
+  // Retryable failure should not mark the branch failed or clear ownership.
   assert.equal(prisma.branch.status, "ingesting");
   assert.ok(prisma.branch.processingToken);
   assert.deepEqual(prisma.statusHistory, ["ingesting"]);
-  assert.ok(chunkStore.deletedForBranch.includes("branch-1"));
 });
 
 test("private jobs pass one installation fetcher to every GitHub call", async () => {
@@ -1000,10 +1025,12 @@ test("private jobs pass one installation fetcher to every GitHub call", async ()
     seenFetchers.push(fetcher);
     return "a".repeat(40);
   };
-  deps.fetchTree = async (_owner, _repo, _sha, _limits, fetcher) => {
+  deps.stageInventory = async ({ fetcher }) => {
     seenFetchers.push(fetcher);
-    return { indexableFiles: [], repositoryFilePaths: [] };
+    if (prisma.branch) (prisma.branch as any).pendingRepositoryFilePaths = { staged: true, repositoryFilePathCount: 0, indexableFileCount: 0, indexableSourceBytes: 0 };
+    return { indexableFileCount: 0, indexableSourceBytes: 0, repositoryFilePathCount: 0 };
   };
+  deps.listIndexable = async function* () {};
   deps.fetchContent = async (_owner, _repo, _sha, fetcher) => {
     seenFetchers.push(fetcher);
     return "";
@@ -1021,7 +1048,7 @@ test("private jobs pass one installation fetcher to every GitHub call", async ()
     repositoryId: 456n,
   });
   assert.ok(seenFetchers.every((fetcher) => fetcher === sentinel));
-  assert.equal(seenFetchers.length, 2, "branch and tree use installation auth");
+  assert.equal(seenFetchers.length, 2, "branch + inventory/tree use installation auth");
 
   const serialized = JSON.stringify(privateJob);
   for (const secretPrefix of ["ghs_", "eyJ", "-----BEGIN"]) {
@@ -1051,10 +1078,12 @@ test("public jobs keep the plain fetch path and never call the token service", a
     seenFetchers.push(fetcher);
     return "a".repeat(40);
   };
-  deps.fetchTree = async (_owner, _repo, _sha, _limits, fetcher) => {
+  deps.stageInventory = async ({ fetcher }) => {
     seenFetchers.push(fetcher);
-    return { indexableFiles: [], repositoryFilePaths: [] };
+    if (prisma.branch) (prisma.branch as any).pendingRepositoryFilePaths = { staged: true, repositoryFilePathCount: 0, indexableFileCount: 0, indexableSourceBytes: 0 };
+    return { indexableFileCount: 0, indexableSourceBytes: 0, repositoryFilePathCount: 0 };
   };
+  deps.listIndexable = async function* () {};
 
   await processIngestionJob(jobData, deps);
 
