@@ -165,28 +165,14 @@ const jobData: ChunkEmbeddingJob = {
 test("processChunkEmbeddingJob claims and embeds a batch", async () => {
   const prisma = new FakeBranchStore();
   const chunkStore = new FakeChunkStore();
+  const embeddedTexts: string[][] = [];
   const deps: ChunkEmbeddingWorkerDependencies = {
     prisma: prisma as never,
     chunkStore: chunkStore as unknown as CodeChunkStore,
-    fetchChunkBatch: async (_branchIndexId, chunkIds) =>
-      chunkIds.map((id) => ({
-        id,
-        branchIndexId: jobData.branchIndexId,
-        filePath: "src/sample.ts",
-        content: "const value = 1;",
-        startLine: 1,
-        endLine: 1,
-        language: "typescript",
-        symbolName: "value",
-        commitSha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-        embedding: [],
-        sourceBlobSha: null,
-        embeddingStatus: "pending",
-        isActive: false,
-        ingestionAttempt: jobData.ingestionAttempt,
-        batchExecutionToken: null,
-      })),
-    embedder: async () => [[1, 2, 3], [4, 5, 6]],
+    embedder: async (texts) => {
+      embeddedTexts.push([...texts]);
+      return [[1, 2, 3], [4, 5, 6]];
+    },
   };
 
   await processChunkEmbeddingJob(jobData, deps);
@@ -196,6 +182,9 @@ test("processChunkEmbeddingJob claims and embeds a batch", async () => {
   assert.deepEqual(chunkStore.finalized, [jobData.commitSha]);
   assert.deepEqual(chunkStore.events, ["persist", "finalize"]);
   assert.deepEqual(chunkStore.failed, []);
+  assert.equal(embeddedTexts.length, 1);
+  assert.match(embeddedTexts[0][0] ?? "", /File: src\/sample\.ts/);
+  assert.match(embeddedTexts[0][0] ?? "", /const value = 1;/);
 });
 
 test("processChunkEmbeddingJob retries finalization when chunks were already completed", async () => {
@@ -204,7 +193,6 @@ test("processChunkEmbeddingJob retries finalization when chunks were already com
   const deps: ChunkEmbeddingWorkerDependencies = {
     prisma: prisma as never,
     chunkStore: chunkStore as unknown as CodeChunkStore,
-    fetchChunkBatch: async () => [],
     embedder: async () => [],
   };
   chunkStore.claimBatchChunks = async () => [];
@@ -221,24 +209,6 @@ test("redelivered batch execution gets a fresh execution token", async () => {
   const deps: ChunkEmbeddingWorkerDependencies = {
     prisma: prisma as never,
     chunkStore,
-    fetchChunkBatch: async (_branchIndexId, chunkIds) =>
-      chunkIds.map((id) => ({
-        id,
-        branchIndexId: jobData.branchIndexId,
-        filePath: "src/sample.ts",
-        content: "const value = 1;",
-        startLine: 1,
-        endLine: 1,
-        language: "typescript",
-        symbolName: "value",
-        commitSha: jobData.commitSha,
-        embedding: [],
-        sourceBlobSha: null,
-        embeddingStatus: "pending",
-        isActive: false,
-        ingestionAttempt: jobData.ingestionAttempt,
-        batchExecutionToken: null,
-      })),
     embedder: async () => [[1, 2, 3], [4, 5, 6]],
   };
 
@@ -259,24 +229,6 @@ test("processChunkEmbeddingJob marks failed chunks when embedding generation err
   const deps: ChunkEmbeddingWorkerDependencies = {
     prisma: prisma as never,
     chunkStore: chunkStore as unknown as CodeChunkStore,
-    fetchChunkBatch: async (_branchIndexId, chunkIds) =>
-      chunkIds.map((id) => ({
-        id,
-        branchIndexId: jobData.branchIndexId,
-        filePath: "src/sample.ts",
-        content: "const value = 1;",
-        startLine: 1,
-        endLine: 1,
-        language: "typescript",
-        symbolName: "value",
-        commitSha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-        embedding: [],
-        sourceBlobSha: null,
-        embeddingStatus: "pending",
-        isActive: false,
-        ingestionAttempt: jobData.ingestionAttempt,
-        batchExecutionToken: null,
-      })),
     embedder: async () => {
       throw new Error("Voyage backend unavailable");
     },
@@ -405,24 +357,6 @@ test("stale batch execution cannot persist after terminal failure invalidates it
   const deps: ChunkEmbeddingWorkerDependencies = {
     prisma: prisma as never,
     chunkStore,
-    fetchChunkBatch: async (_branchIndexId, chunkIds) =>
-      chunkIds.map((id) => ({
-        id,
-        branchIndexId: jobData.branchIndexId,
-        filePath: "src/sample.ts",
-        content: "const value = 1;",
-        startLine: 1,
-        endLine: 1,
-        language: "typescript",
-        symbolName: "value",
-        commitSha: jobData.commitSha,
-        embedding: [],
-        sourceBlobSha: null,
-        embeddingStatus: "pending",
-        isActive: false,
-        ingestionAttempt: jobData.ingestionAttempt,
-        batchExecutionToken: null,
-      })),
     embedder: async () => {
       prisma.branch!.status = "failed";
       prisma.branch!.processingToken = null;

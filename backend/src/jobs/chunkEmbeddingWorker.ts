@@ -17,17 +17,12 @@ import type { ChunkEmbeddingJob } from "./chunkEmbeddingQueue.js";
 export interface ChunkEmbeddingWorkerDependencies {
   prisma: typeof defaultPrisma;
   chunkStore: CodeChunkStore;
-  fetchChunkBatch: (branchIndexId: string, chunkIds: string[]) => Promise<CodeChunkRecord[]>;
   embedder: (texts: string[]) => Promise<number[][]>;
 }
 
 export const defaultChunkEmbeddingDependencies: ChunkEmbeddingWorkerDependencies = {
   prisma: defaultPrisma,
   chunkStore: prismaCodeChunkStore,
-  fetchChunkBatch: async (branchIndexId, chunkIds) =>
-    (await defaultPrisma.codeChunk.findMany({
-      where: { branchIndexId, id: { in: chunkIds } },
-    })) as unknown as CodeChunkRecord[],
   embedder: (texts) => generateVoyageEmbeddings(texts),
 };
 
@@ -145,7 +140,8 @@ export async function processChunkEmbeddingJob(
     }
   };
 
-  let claimed: CodeChunkRecord[] = [];
+  let claimedIds: string[] = [];
+  let claimed: CodeChunkRecord[] | undefined;
   try {
     claimed = await deps.chunkStore.claimBatchChunks(
       jobData.branchIndexId,
@@ -165,14 +161,16 @@ export async function processChunkEmbeddingJob(
     throw error;
   }
 
+  claimedIds = claimed.map((chunk) => chunk.id);
   console.info("Claimed staged chunks for embedding", {
     ...logContext,
-    claimedChunkCount: claimed.length,
+    claimedChunkCount: claimedIds.length,
     batchExecutionToken,
   });
-  logProcessMemory("embedding:after-claim", { component: "chunk-embedding-worker", ...logContext, claimedChunkCount: claimed.length });
+  logProcessMemory("embedding:after-claim", { component: "chunk-embedding-worker", ...logContext, claimedChunkCount: claimedIds.length });
 
-  if (claimed.length === 0) {
+  if (claimedIds.length === 0) {
+    claimed = undefined;
     await finalizePreviouslyCompletedBatch();
     logProcessMemory("embedding:job:complete", { component: "chunk-embedding-worker", ...logContext, claimedChunkCount: 0, finalized: "skipped-empty-claim" });
     console.info("[chunk-embedding-worker] job:complete", { ...logContext, claimedChunkCount: 0, finalized: "skipped-empty-claim" });
@@ -180,29 +178,24 @@ export async function processChunkEmbeddingJob(
   }
 
   try {
-    const chunks = await deps.fetchChunkBatch(
-      jobData.branchIndexId,
-      claimed.map((chunk) => chunk.id),
-    );
-    if (chunks.length !== claimed.length) {
-      throw new Error(
-        `Claimed chunk count mismatch (expected ${claimed.length}, got ${chunks.length}).`,
-      );
-    }
-    logProcessMemory("embedding:after-db-fetch", { component: "chunk-embedding-worker", ...logContext, claimedChunkCount: chunks.length, fetchedChunkCount: chunks.length });
+    // Build embedding texts, then release claimed chunk records (content-bearing)
+    // before the Voyage call.
+    const texts = claimed.map((chunk) => buildChunkEmbeddingText(chunk));
+    claimed = undefined;
 
+    logProcessMemory("embedding:after-build-texts", { component: "chunk-embedding-worker", ...logContext, claimedChunkCount: claimedIds.length, textCount: texts.length });
     console.info("Generating embeddings for claimed chunks", {
       ...logContext,
-      claimedChunkCount: chunks.length,
+      claimedChunkCount: claimedIds.length,
     });
-    const texts = chunks.map((chunk) => buildChunkEmbeddingText(chunk));
-    logProcessMemory("embedding:after-build-texts", { component: "chunk-embedding-worker", ...logContext, claimedChunkCount: chunks.length, textCount: texts.length });
-    logProcessMemory("embedding:before-voyage", { component: "chunk-embedding-worker", ...logContext, claimedChunkCount: chunks.length, textCount: texts.length });
-    const embeddings = await deps.embedder(texts);
-    logProcessMemory("embedding:after-voyage", { component: "chunk-embedding-worker", ...logContext, claimedChunkCount: chunks.length, embeddingCount: embeddings.length });
-    if (embeddings.length !== chunks.length) {
+    logProcessMemory("embedding:before-voyage", { component: "chunk-embedding-worker", ...logContext, claimedChunkCount: claimedIds.length, textCount: texts.length });
+    let embeddings = await deps.embedder(texts);
+    // Text strings are no longer needed after the Voyage call.
+    texts.length = 0;
+    logProcessMemory("embedding:after-voyage", { component: "chunk-embedding-worker", ...logContext, claimedChunkCount: claimedIds.length, embeddingCount: embeddings.length });
+    if (embeddings.length !== claimedIds.length) {
       throw new Error(
-        `Embedding count mismatch (expected ${chunks.length}, got ${embeddings.length}).`,
+        `Embedding count mismatch (expected ${claimedIds.length}, got ${embeddings.length}).`,
       );
     }
     console.info("Generated embeddings for chunk batch", {
@@ -219,17 +212,19 @@ export async function processChunkEmbeddingJob(
       jobData.ingestionAttempt,
       jobData.processingToken,
       batchExecutionToken,
-      chunks.map((chunk) => chunk.id),
+      claimedIds,
       embeddings,
     );
-    logProcessMemory("embedding:after-db-persist", { component: "chunk-embedding-worker", ...logContext, persistedChunkCount: chunks.length });
+    logProcessMemory("embedding:after-db-persist", { component: "chunk-embedding-worker", ...logContext, persistedChunkCount: claimedIds.length });
     console.info("Persisted embeddings for chunk batch", {
       ...logContext,
-      persistedChunkCount: chunks.length,
+      persistedChunkCount: claimedIds.length,
     });
+    // Embeddings are no longer needed after persistence.
+    embeddings = [];
     await finalizeIfComplete();
-    logProcessMemory("embedding:job:complete", { component: "chunk-embedding-worker", ...logContext, persistedChunkCount: chunks.length });
-    console.info("[chunk-embedding-worker] job:complete", { ...logContext, persistedChunkCount: chunks.length });
+    logProcessMemory("embedding:job:complete", { component: "chunk-embedding-worker", ...logContext, persistedChunkCount: claimedIds.length });
+    console.info("[chunk-embedding-worker] job:complete", { ...logContext, persistedChunkCount: claimedIds.length });
   } catch (error) {
     if (
       error instanceof IngestionOwnershipLostError ||
@@ -254,7 +249,7 @@ export async function processChunkEmbeddingJob(
           jobData.ingestionAttempt,
           jobData.processingToken,
           batchExecutionToken,
-          claimed.map((chunk) => chunk.id),
+          claimedIds,
         );
         console.info("Marked still-owned batch chunks failed", logContext);
       } catch (failureError) {
