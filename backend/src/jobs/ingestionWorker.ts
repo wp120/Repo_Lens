@@ -757,7 +757,7 @@ export async function handleIngestionJobFailure(
       `UPDATE branch_indexes
        SET pending_repository_file_paths = NULL
        WHERE id = $1::uuid
-         AND ingestion_attempt = $2
+         AND ingestion_attempt = $2::int
          AND status = 'failed'`,
       job.data.branchIndexId,
       job.data.attempt,

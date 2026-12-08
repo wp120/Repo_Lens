@@ -1,4 +1,4 @@
-﻿-- CreateTable
+-- CreateTable
 CREATE TABLE "branch_repository_files" (
     "id" UUID NOT NULL,
     "branch_index_id" UUID NOT NULL,

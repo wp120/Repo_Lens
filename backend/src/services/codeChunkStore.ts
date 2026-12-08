@@ -112,7 +112,7 @@ export const prismaCodeChunkStore: CodeChunkStore = {
       `UPDATE branch_indexes
        SET pending_repository_file_paths = $4::jsonb
        WHERE id = $1::uuid
-         AND ingestion_attempt = $2
+         AND ingestion_attempt = $2::int
          AND processing_token = $3::uuid`,
       branchIndexId,
       ingestionAttempt,
@@ -135,7 +135,7 @@ export const prismaCodeChunkStore: CodeChunkStore = {
       const owner = await tx.$queryRawUnsafe<Array<{ id: string }>>(
         `SELECT id FROM branch_indexes
          WHERE id = $1::uuid
-           AND ingestion_attempt = $2
+           AND ingestion_attempt = $2::int
            AND processing_token = $3::uuid
          FOR UPDATE`,
         branchIndexId,
@@ -214,7 +214,7 @@ export const prismaCodeChunkStore: CodeChunkStore = {
              pending_repository_file_paths = NULL,
              published_commit_sha = $4
          WHERE id = $1::uuid
-           AND ingestion_attempt = $2
+           AND ingestion_attempt = $2::int
            AND processing_token = $3::uuid
            AND pending_repository_file_paths IS NOT NULL`,
         branchIndexId,
@@ -237,7 +237,7 @@ export const prismaCodeChunkStore: CodeChunkStore = {
       const owner = await tx.$queryRawUnsafe<Array<{ id: string }>>(
         `SELECT id FROM branch_indexes
          WHERE id = $1::uuid
-           AND ingestion_attempt = $2
+           AND ingestion_attempt = $2::int
            AND processing_token = $3::uuid
          FOR UPDATE`,
         branchIndexId,
@@ -275,7 +275,7 @@ export const prismaCodeChunkStore: CodeChunkStore = {
         const owner = await tx.$queryRawUnsafe<Array<{ id: string }>>(
           `SELECT id FROM branch_indexes
            WHERE id = $1::uuid
-             AND ingestion_attempt = $2
+             AND ingestion_attempt = $2::int
              AND processing_token = $3::uuid
            FOR UPDATE`,
           branchIndexId,
@@ -368,7 +368,7 @@ export const prismaCodeChunkStore: CodeChunkStore = {
       const owner = await tx.$queryRawUnsafe<Array<{ id: string }>>(
         `SELECT id FROM branch_indexes
          WHERE id = $1::uuid
-           AND ingestion_attempt = $2
+           AND ingestion_attempt = $2::int
            AND processing_token = $3::uuid
          FOR UPDATE`,
         branchIndexId,
@@ -385,7 +385,7 @@ export const prismaCodeChunkStore: CodeChunkStore = {
              batch_execution_token = $3::uuid
          WHERE id = ANY($4::uuid[])
            AND branch_index_id = $1::uuid
-           AND ingestion_attempt = $2
+           AND ingestion_attempt = $2::int
            AND embedding_status IN ('pending', 'failed', 'processing')
            AND is_active = false
          RETURNING
@@ -432,7 +432,7 @@ export const prismaCodeChunkStore: CodeChunkStore = {
       const owner = await tx.$queryRawUnsafe<Array<{ id: string }>>(
         `SELECT id FROM branch_indexes
          WHERE id = $1::uuid
-           AND ingestion_attempt = $2
+           AND ingestion_attempt = $2::int
            AND processing_token = $3::uuid
          FOR UPDATE`,
         branchIndexId,
@@ -454,7 +454,7 @@ export const prismaCodeChunkStore: CodeChunkStore = {
                is_active = false
            WHERE id = $2::uuid
              AND branch_index_id = $3::uuid
-             AND ingestion_attempt = $4
+             AND ingestion_attempt = $4::int
              AND batch_execution_token = $5::uuid
              AND embedding_status = 'processing'`,
           toVectorString(embedding),
@@ -483,7 +483,7 @@ export const prismaCodeChunkStore: CodeChunkStore = {
       const owner = await tx.$queryRawUnsafe<Array<{ id: string }>>(
         `SELECT id FROM branch_indexes
          WHERE id = $1::uuid
-           AND ingestion_attempt = $2
+           AND ingestion_attempt = $2::int
            AND processing_token = $3::uuid
          FOR UPDATE`,
         branchIndexId,
@@ -501,7 +501,7 @@ export const prismaCodeChunkStore: CodeChunkStore = {
              is_active = false
          WHERE id = ANY($1::uuid[])
            AND branch_index_id = $2::uuid
-           AND ingestion_attempt = $3
+           AND ingestion_attempt = $3::int
            AND batch_execution_token = $4::uuid
            AND embedding_status = 'processing'`,
         chunkIds,
@@ -526,7 +526,7 @@ export const prismaCodeChunkStore: CodeChunkStore = {
                 pending_repository_file_paths IS NOT NULL AS has_pending_repository_file_paths
          FROM branch_indexes
          WHERE id = $1::uuid
-           AND ingestion_attempt = $2
+           AND ingestion_attempt = $2::int
            AND processing_token = $3::uuid
          FOR UPDATE`,
         branchIndexId,
@@ -541,7 +541,7 @@ export const prismaCodeChunkStore: CodeChunkStore = {
         `SELECT count(*)::int AS count
          FROM branch_repository_files
          WHERE branch_index_id = $1::uuid
-           AND ingestion_attempt = $2
+           AND ingestion_attempt = $2::int
            AND is_active = false`,
         branchIndexId,
         ingestionAttempt,
@@ -555,7 +555,7 @@ export const prismaCodeChunkStore: CodeChunkStore = {
         `SELECT count(*)::int AS count
          FROM code_chunks
          WHERE branch_index_id = $1::uuid
-           AND ingestion_attempt = $2
+           AND ingestion_attempt = $2::int
            AND (
              commit_sha <> $3::varchar(40)
              OR embedding_status <> 'completed'
@@ -578,7 +578,7 @@ export const prismaCodeChunkStore: CodeChunkStore = {
         `UPDATE code_chunks
          SET is_active = true
          WHERE branch_index_id = $1::uuid
-           AND ingestion_attempt = $2
+           AND ingestion_attempt = $2::int
            AND commit_sha = $3
            AND embedding_status = 'completed'
            AND embedding IS NOT NULL`,
@@ -602,13 +602,13 @@ export const prismaCodeChunkStore: CodeChunkStore = {
       );
       await tx.$executeRawUnsafe(
         `UPDATE branch_repository_files SET is_active = true
-         WHERE branch_index_id = $1::uuid AND ingestion_attempt = $2 AND is_active = false`,
+         WHERE branch_index_id = $1::uuid AND ingestion_attempt = $2::int AND is_active = false`,
         branchIndexId,
         ingestionAttempt,
       );
       await tx.$executeRawUnsafe(
         `DELETE FROM branch_repository_files
-         WHERE branch_index_id = $1::uuid AND (ingestion_attempt <> $2 OR is_active = false)`,
+         WHERE branch_index_id = $1::uuid AND (ingestion_attempt <> $2::int OR is_active = false)`,
         branchIndexId,
         ingestionAttempt,
       );
@@ -626,7 +626,7 @@ export const prismaCodeChunkStore: CodeChunkStore = {
              pending_repository_file_paths = NULL,
              updated_at = NOW()
          WHERE id = $1::uuid
-           AND ingestion_attempt = $2
+           AND ingestion_attempt = $2::int
            AND processing_token = $3::uuid`,
         branchIndexId,
         ingestionAttempt,
@@ -648,7 +648,7 @@ export const prismaCodeChunkStore: CodeChunkStore = {
       const owner = await tx.$queryRawUnsafe<Array<{ id: string }>>(
         `SELECT id FROM branch_indexes
          WHERE id = $1::uuid
-           AND ingestion_attempt = $2
+           AND ingestion_attempt = $2::int
            AND processing_token = $3::uuid
            AND status = 'ingesting'
          FOR UPDATE`,
@@ -668,7 +668,7 @@ export const prismaCodeChunkStore: CodeChunkStore = {
              pending_repository_file_paths = NULL,
              updated_at = NOW()
          WHERE id = $1::uuid
-           AND ingestion_attempt = $2
+           AND ingestion_attempt = $2::int
            AND processing_token = $3::uuid
            AND status = 'ingesting'`,
         branchIndexId,
@@ -683,7 +683,7 @@ export const prismaCodeChunkStore: CodeChunkStore = {
       await tx.$executeRawUnsafe(
         `DELETE FROM code_chunks
          WHERE branch_index_id = $1::uuid
-           AND ingestion_attempt = $2
+           AND ingestion_attempt = $2::int
            AND is_active = false`,
         branchIndexId,
         ingestionAttempt,
@@ -691,7 +691,7 @@ export const prismaCodeChunkStore: CodeChunkStore = {
       await tx.$executeRawUnsafe(
         `DELETE FROM branch_repository_files
          WHERE branch_index_id = $1::uuid
-           AND ingestion_attempt = $2
+           AND ingestion_attempt = $2::int
            AND is_active = false`,
         branchIndexId,
         ingestionAttempt,

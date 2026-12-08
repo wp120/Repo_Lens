@@ -83,11 +83,11 @@ export async function stageRepositoryInventory(options: {
   await db.$executeRawUnsafe(
     `DELETE FROM branch_repository_files
      WHERE branch_index_id = $1::uuid
-       AND ingestion_attempt = $2
+       AND ingestion_attempt = $2::int
        AND is_active = false
        AND EXISTS (
          SELECT 1 FROM branch_indexes bi
-         WHERE bi.id = $1::uuid AND bi.ingestion_attempt = $2 AND bi.processing_token = $3::uuid
+         WHERE bi.id = $1::uuid AND bi.ingestion_attempt = $2::int AND bi.processing_token = $3::uuid
        )`,
     branchIndexId,
     ingestionAttempt,
@@ -219,7 +219,7 @@ export async function stageRepositoryInventory(options: {
   const marked = await db.$executeRawUnsafe(
     `UPDATE branch_indexes
      SET pending_repository_file_paths = $4::jsonb
-     WHERE id = $1::uuid AND ingestion_attempt = $2 AND processing_token = $3::uuid`,
+     WHERE id = $1::uuid AND ingestion_attempt = $2::int AND processing_token = $3::uuid`,
     branchIndexId,
     ingestionAttempt,
     processingToken,
@@ -245,7 +245,7 @@ async function insertInventoryBatch(
   for (let i = 0; i < batch.length; i++) {
     const row = batch[i];
     const o = 3 + i * 6;
-    values.push(`($${o + 1}::uuid,$1::uuid,$2,$${o + 2},$${o + 3},$${o + 4},$${o + 5})`);
+    values.push(`($${o + 1}::uuid,$1::uuid,$2::int,$${o + 2},$${o + 3},$${o + 4}::int,$${o + 5}::boolean)`);
     params.push(row.id, row.filePath, row.blobSha, row.sizeBytes, row.isIndexable);
   }
 
@@ -256,7 +256,7 @@ async function insertInventoryBatch(
      FROM (VALUES ${values.join(",")}) AS v(id, branch_index_id, ingestion_attempt, file_path, blob_sha, size_bytes, is_indexable)
      WHERE EXISTS (
        SELECT 1 FROM branch_indexes bi
-       WHERE bi.id = $1::uuid AND bi.ingestion_attempt = $2 AND bi.processing_token = $3::uuid
+       WHERE bi.id = $1::uuid AND bi.ingestion_attempt = $2::int AND bi.processing_token = $3::uuid
      )
      ON CONFLICT (branch_index_id, ingestion_attempt, file_path) DO NOTHING
      RETURNING is_indexable, size_bytes`,
@@ -266,7 +266,7 @@ async function insertInventoryBatch(
   // If ownership was lost, no rows may be inserted; detect by re-checking owner.
   if (rows.length === 0) {
     const owner = await db.$queryRawUnsafe<Array<{ id: string }>>(
-      `SELECT id FROM branch_indexes WHERE id = $1::uuid AND ingestion_attempt = $2 AND processing_token = $3::uuid`,
+      `SELECT id FROM branch_indexes WHERE id = $1::uuid AND ingestion_attempt = $2::int AND processing_token = $3::uuid`,
       branchIndexId,
       ingestionAttempt,
       processingToken,
@@ -302,11 +302,11 @@ export async function* listIndexableInventory(
       `SELECT file_path, blob_sha, size_bytes
        FROM branch_repository_files
        WHERE branch_index_id = $1::uuid
-         AND ingestion_attempt = $2
+         AND ingestion_attempt = $2::int
          AND is_indexable = true
          AND is_active = false
        ORDER BY file_path ASC
-       LIMIT $3 OFFSET $4`,
+       LIMIT $3::int OFFSET $4::int`,
       branchIndexId,
       ingestionAttempt,
       batchSize,
