@@ -244,8 +244,8 @@ async function insertInventoryBatch(
   const values: string[] = [];
   for (let i = 0; i < batch.length; i++) {
     const row = batch[i];
-    const o = 3 + i * 6;
-    values.push(`($${o + 1}::uuid,$1::uuid,$2::int,$${o + 2},$${o + 3},$${o + 4}::int,$${o + 5}::boolean)`);
+    const o = 3 + i * 5;
+    values.push(`($${o + 1}::uuid,$1::uuid,$2::int,$${o + 2}::text,$${o + 3}::text,$${o + 4}::int,$${o + 5}::boolean)`);
     params.push(row.id, row.filePath, row.blobSha, row.sizeBytes, row.isIndexable);
   }
 
