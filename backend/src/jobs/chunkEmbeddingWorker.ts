@@ -75,15 +75,17 @@ export async function handleChunkEmbeddingJobFailure(
 export async function processChunkEmbeddingJob(
   jobData: ChunkEmbeddingJob,
   deps: ChunkEmbeddingWorkerDependencies = defaultChunkEmbeddingDependencies,
+  jobId?: string,
 ): Promise<void> {
-  logProcessMemory("embedding:job:start", { component: "chunk-embedding-worker", branchIndexId: jobData.branchIndexId, attempt: jobData.ingestionAttempt, chunkCount: jobData.chunkIds.length });
-  const batchExecutionToken = randomUUID();
   const logContext = {
     branchIndexId: jobData.branchIndexId,
-    ingestionAttempt: jobData.ingestionAttempt,
+    attempt: jobData.ingestionAttempt,
+    jobId,
     chunkCount: jobData.chunkIds.length,
   };
-  console.info("Starting chunk embedding batch", logContext);
+  console.info("[chunk-embedding-worker] job:start", logContext);
+  logProcessMemory("embedding:job:start", { component: "chunk-embedding-worker", ...logContext });
+  const batchExecutionToken = randomUUID();
 
   const branchIndex = await deps.prisma.branchIndex.findUnique({
     where: { id: jobData.branchIndexId },
@@ -168,9 +170,12 @@ export async function processChunkEmbeddingJob(
     claimedChunkCount: claimed.length,
     batchExecutionToken,
   });
+  logProcessMemory("embedding:after-claim", { component: "chunk-embedding-worker", ...logContext, claimedChunkCount: claimed.length });
 
   if (claimed.length === 0) {
     await finalizePreviouslyCompletedBatch();
+    logProcessMemory("embedding:job:complete", { component: "chunk-embedding-worker", ...logContext, claimedChunkCount: 0, finalized: "skipped-empty-claim" });
+    console.info("[chunk-embedding-worker] job:complete", { ...logContext, claimedChunkCount: 0, finalized: "skipped-empty-claim" });
     return;
   }
 
@@ -184,13 +189,17 @@ export async function processChunkEmbeddingJob(
         `Claimed chunk count mismatch (expected ${claimed.length}, got ${chunks.length}).`,
       );
     }
+    logProcessMemory("embedding:after-db-fetch", { component: "chunk-embedding-worker", ...logContext, claimedChunkCount: chunks.length, fetchedChunkCount: chunks.length });
 
     console.info("Generating embeddings for claimed chunks", {
       ...logContext,
       claimedChunkCount: chunks.length,
     });
     const texts = chunks.map((chunk) => buildChunkEmbeddingText(chunk));
+    logProcessMemory("embedding:after-build-texts", { component: "chunk-embedding-worker", ...logContext, claimedChunkCount: chunks.length, textCount: texts.length });
+    logProcessMemory("embedding:before-voyage", { component: "chunk-embedding-worker", ...logContext, claimedChunkCount: chunks.length, textCount: texts.length });
     const embeddings = await deps.embedder(texts);
+    logProcessMemory("embedding:after-voyage", { component: "chunk-embedding-worker", ...logContext, claimedChunkCount: chunks.length, embeddingCount: embeddings.length });
     if (embeddings.length !== chunks.length) {
       throw new Error(
         `Embedding count mismatch (expected ${chunks.length}, got ${embeddings.length}).`,
@@ -213,11 +222,14 @@ export async function processChunkEmbeddingJob(
       chunks.map((chunk) => chunk.id),
       embeddings,
     );
+    logProcessMemory("embedding:after-db-persist", { component: "chunk-embedding-worker", ...logContext, persistedChunkCount: chunks.length });
     console.info("Persisted embeddings for chunk batch", {
       ...logContext,
       persistedChunkCount: chunks.length,
     });
     await finalizeIfComplete();
+    logProcessMemory("embedding:job:complete", { component: "chunk-embedding-worker", ...logContext, persistedChunkCount: chunks.length });
+    console.info("[chunk-embedding-worker] job:complete", { ...logContext, persistedChunkCount: chunks.length });
   } catch (error) {
     if (
       error instanceof IngestionOwnershipLostError ||
@@ -269,10 +281,18 @@ export function startChunkEmbeddingWorker(
   chunkEmbeddingWorker = new Worker<ChunkEmbeddingJob>(
     "chunk-embedding",
     async (job: Job<ChunkEmbeddingJob>) => {
-      console.log(
-        `Worker starting chunk batch for branchIndex ${job.data.branchIndexId} (${job.data.chunkIds.length} chunks)`,
-      );
-      await processChunkEmbeddingJob(job.data, deps);
+      console.info("[chunk-embedding-worker] job:active", {
+        jobId: job.id,
+        branchIndexId: job.data.branchIndexId,
+        attempt: job.data.ingestionAttempt,
+        chunkCount: job.data.chunkIds.length,
+      });
+      await processChunkEmbeddingJob(job.data, deps, typeof job.id === "string" ? job.id : String(job.id ?? ""));
+      console.info("[chunk-embedding-worker] job:returned", {
+        jobId: job.id,
+        branchIndexId: job.data.branchIndexId,
+        attempt: job.data.ingestionAttempt,
+      });
     },
     {
       connection: createRedisConnection({

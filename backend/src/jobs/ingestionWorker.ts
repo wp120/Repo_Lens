@@ -154,11 +154,15 @@ function logMemory(stage: string, details: Record<string, unknown> = {}): void {
 export async function processIngestionJob(
   jobData: IngestionJob,
   deps: IngestionWorkerDependencies = defaultWorkerDependencies,
+  jobId?: string,
 ): Promise<void> {
-  logMemory("job:start", {
+  const base = {
     branchIndexId: jobData.branchIndexId,
     attempt: jobData.attempt,
-  });
+    jobId,
+  };
+  console.info("[ingestion-worker] job:start", base);
+  logMemory("ingestion:job:start", base);
   // The enqueue-time token is reused across retries of this attempt. Legacy
   // jobs that lack it still get a per-execution token.
   const processingToken = jobData.processingToken ?? randomUUID();
@@ -223,7 +227,7 @@ export async function processIngestionJob(
       branchIndex.branchName,
       githubFetch,
     );
-    logMemory("after:resolveCommit", { branchIndexId: branchIndex.id });
+    logMemory("after:resolveCommit", { ...base, commitSha });
 
     // Stage complete repository inventory incrementally (bounded memory).
     const inventory = await deps.stageInventory({
@@ -234,10 +238,10 @@ export async function processIngestionJob(
       ingestionAttempt: jobData.attempt,
       processingToken,
       fetcher: githubFetch,
-      onBatch: (summary) => logMemory("inventory:batch", { branchIndexId: branchIndex.id, ...summary }),
+      onBatch: (summary) => logMemory("inventory:batch", { ...base, ...summary }),
     });
     logMemory("after:stageInventory", {
-      branchIndexId: branchIndex.id,
+      ...base,
       indexableFileCount: inventory.indexableFileCount,
       repositoryFilePathCount: inventory.repositoryFilePathCount,
     });
@@ -268,14 +272,16 @@ export async function processIngestionJob(
           chunkIds,
         });
         console.info("Enqueued chunk embedding batch", {
-          branchIndexId: branchIndex.id,
-          ingestionAttempt: jobData.attempt,
+          ...base,
           chunkCount: chunkIds.length,
+          final: force && pendingBatchIds.length === 0,
         });
-        logMemory("embedding:batch-enqueued", {
-          branchIndexId: branchIndex.id,
+        logMemory(force && pendingBatchIds.length === 0 ? "embedding:batch-enqueued:final" : "embedding:batch-enqueued", {
+          ...base,
           chunkCount: chunkIds.length,
           stagedChunkCount,
+          pendingBatchIdsRemaining: pendingBatchIds.length,
+          final: force && pendingBatchIds.length === 0,
         });
       }
     };
@@ -285,7 +291,7 @@ export async function processIngestionJob(
       for (const file of batch) {
         fileIndex += 1;
         logMemory("file:start", {
-          branchIndexId: branchIndex.id,
+          ...base,
           file: file.path,
           fileSize: file.size,
           index: fileIndex,
@@ -296,6 +302,7 @@ export async function processIngestionJob(
           const fileResult = await runIngestionFileInChild({
             kind: "file",
             job: jobData,
+            jobId,
             processingToken,
             commitSha,
             file,
@@ -306,7 +313,7 @@ export async function processIngestionJob(
           pendingBatchIds.push(...fileResult.chunkIds);
           await flushEmbeddingBatch(false);
           logMemory("file:child-complete", {
-            branchIndexId: branchIndex.id,
+            ...base,
             file: file.path,
             chunkCount: fileResult.chunkIds.length,
             stagedChunkCount,
@@ -322,14 +329,17 @@ export async function processIngestionJob(
           throw new Error(`Cumulative source content exceeds limit (${ingestionLimits.indexableSourceBytes} bytes).`);
         }
 
+        logMemory("file:fetch:before", { ...base, file: file.path, fileSize: file.size });
         const content = await deps.fetchContent(
           branchIndex.repository.owner,
           branchIndex.repository.name,
           file.sha,
           githubFetch,
         );
-        logMemory("file:fetched", { branchIndexId: branchIndex.id, file: file.path, contentChars: content.length });
+        logMemory("file:fetch:after", { ...base, file: file.path, contentChars: content.length });
+        logMemory("file:fetched", { ...base, file: file.path, contentChars: content.length });
 
+        logMemory("file:chunk:before", { ...base, file: file.path, contentChars: content.length });
         const chunks = await deps.chunker(file.path, content, commitSha, {
           maxChunkChars: ingestionLimits.maxChunkChars,
           minChunkChars: ingestionLimits.minChunkChars,
@@ -337,10 +347,11 @@ export async function processIngestionJob(
           maxTokensPerChunk: ingestionLimits.maxTokensPerChunk,
           chunkOverlapLines: ingestionLimits.chunkOverlapLines,
         });
-        logMemory("file:chunked", { branchIndexId: branchIndex.id, file: file.path, chunkCount: chunks.length });
+        logMemory("file:chunk:after", { ...base, file: file.path, chunkCount: chunks.length });
+        logMemory("file:chunked", { ...base, file: file.path, chunkCount: chunks.length });
 
         if (chunks.length === 0) {
-          logMemory("file:skipped-empty", { branchIndexId: branchIndex.id, file: file.path });
+          logMemory("file:skipped-empty", { ...base, file: file.path });
           continue;
         }
 
@@ -352,24 +363,35 @@ export async function processIngestionJob(
           sourceBlobSha: file.sha,
         }));
 
+        logMemory("file:stage-db:before", { ...base, file: file.path, chunkCount: fileChunks.length });
         await deps.chunkStore.stageChunks(branchIndex.id, jobData.attempt, processingToken, fileChunks);
+        logMemory("file:stage-db:after", { ...base, file: file.path, chunkCount: fileChunks.length });
         for (const chunk of fileChunks) {
           if (!chunk.id) throw new Error("Staged chunk is missing its database ID.");
           pendingBatchIds.push(chunk.id);
         }
         stagedChunkCount += fileChunks.length;
         await flushEmbeddingBatch(false);
-        logMemory("file:staged", { branchIndexId: branchIndex.id, file: file.path, chunkCount: fileChunks.length, stagedChunkCount });
+        logMemory("file:staged", { ...base, file: file.path, chunkCount: fileChunks.length, stagedChunkCount });
       }
       // Release batch reference before next DB fetch.
     }
 
+    logMemory("ingestion:file-loop:after", {
+      ...base,
+      stagedChunkCount,
+      pendingBatchIds: pendingBatchIds.length,
+    });
     await flushEmbeddingBatch(true);
     console.info("Staged chunks for embedding", {
-      branchIndexId: branchIndex.id,
-      ingestionAttempt: jobData.attempt,
+      ...base,
       commitSha,
       chunkCount: stagedChunkCount,
+    });
+    logMemory("embedding:batch-enqueued:after-final-flush", {
+      ...base,
+      stagedChunkCount,
+      pendingBatchIds: pendingBatchIds.length,
     });
 
     if (stagedChunkCount === 0) {
@@ -377,8 +399,12 @@ export async function processIngestionJob(
         throw new Error("Ingestion finalization is not configured.");
       }
       await deps.chunkStore.finalizeIngestion(branchIndex.id, jobData.attempt, processingToken, commitSha);
+      logMemory("ingestion:job:complete", { ...base, stagedChunkCount, finalized: "empty" });
+      console.info("[ingestion-worker] job:complete", { ...base, stagedChunkCount, finalized: "empty" });
       return;
     }
+    logMemory("ingestion:job:complete", { ...base, stagedChunkCount });
+    console.info("[ingestion-worker] job:complete", { ...base, stagedChunkCount });
     return;
   } catch (error) {
     if (error instanceof IngestionOwnershipLostError) {
@@ -431,6 +457,8 @@ export async function processIngestionJob(
 
     console.error(`Ingestion failed for branch ${branchIndex.id}:`, errorMsg);
     throw error;
+  } finally {
+    logMemory("ingestion:job:before-return", { ...base });
   }
 }
 
@@ -441,6 +469,7 @@ export async function processIngestionJob(
 export interface IngestionFileRunnerPayload {
   kind: "file";
   job: IngestionJob;
+  jobId?: string;
   processingToken: string;
   commitSha: string;
   file: import("../services/githubIngestionLimits.js").IndexableFileEntry;
@@ -459,6 +488,7 @@ export async function processIngestionFile(
   file: import("../services/githubIngestionLimits.js").IndexableFileEntry,
   cumulativeBytesBeforeFile: number,
   deps: IngestionWorkerDependencies = defaultWorkerDependencies,
+  jobId?: string,
 ): Promise<IngestionFileRunnerResult> {
   const branchIndex = await deps.prisma.branchIndex.findUnique({
     where: { id: jobData.branchIndexId },
@@ -495,23 +525,22 @@ export async function processIngestionFile(
     );
   }
 
+  const base = { branchIndexId: branchIndex.id, attempt: jobData.attempt, jobId, file: file.path };
   logMemory("file:start", {
-    branchIndexId: branchIndex.id,
-    file: file.path,
+    ...base,
     fileSize: file.size,
   });
+  logMemory("file:fetch:before", { ...base, fileSize: file.size });
   const content = await deps.fetchContent(
     branchIndex.repository.owner,
     branchIndex.repository.name,
     file.sha,
     githubFetch,
   );
-  logMemory("file:fetched", {
-    branchIndexId: branchIndex.id,
-    file: file.path,
-    contentChars: content.length,
-  });
+  logMemory("file:fetch:after", { ...base, contentChars: content.length });
+  logMemory("file:fetched", { ...base, contentChars: content.length });
 
+  logMemory("file:chunk:before", { ...base, contentChars: content.length });
   const chunks = await deps.chunker(file.path, content, commitSha, {
     maxChunkChars: ingestionLimits.maxChunkChars,
     minChunkChars: ingestionLimits.minChunkChars,
@@ -519,14 +548,11 @@ export async function processIngestionFile(
     maxTokensPerChunk: ingestionLimits.maxTokensPerChunk,
     chunkOverlapLines: ingestionLimits.chunkOverlapLines,
   });
-  logMemory("file:chunked", {
-    branchIndexId: branchIndex.id,
-    file: file.path,
-    chunkCount: chunks.length,
-  });
+  logMemory("file:chunk:after", { ...base, chunkCount: chunks.length });
+  logMemory("file:chunked", { ...base, chunkCount: chunks.length });
 
   if (chunks.length === 0) {
-    logMemory("file:skipped-empty", { branchIndexId: branchIndex.id, file: file.path });
+    logMemory("file:skipped-empty", { ...base });
     return { chunkIds: [], cumulativeBytes };
   }
 
@@ -538,26 +564,27 @@ export async function processIngestionFile(
     sourceBlobSha: file.sha,
   }));
 
+  logMemory("file:stage-db:before", { ...base, chunkCount: fileChunks.length });
   await deps.chunkStore.stageChunks(
     branchIndex.id,
     jobData.attempt,
     processingToken,
     fileChunks,
   );
+  logMemory("file:stage-db:after", { ...base, chunkCount: fileChunks.length });
   const chunkIds: string[] = [];
   for (const chunk of fileChunks) {
     if (!chunk.id) throw new Error("Staged chunk is missing its database ID.");
     chunkIds.push(chunk.id);
   }
   logMemory("file:staged", {
-    branchIndexId: branchIndex.id,
-    file: file.path,
+    ...base,
     chunkCount: fileChunks.length,
     stagedChunkIdCount: chunkIds.length,
   });
   if (global.gc) {
     global.gc();
-    logMemory("file:gc", { branchIndexId: branchIndex.id, file: file.path });
+    logMemory("file:gc", { ...base });
   }
   return { chunkIds, cumulativeBytes };
 }
@@ -787,15 +814,23 @@ export function startIngestionWorker(
   ingestionWorker = new Worker<IngestionJob>(
     "repository-ingestion",
     async (job: Job<IngestionJob>) => {
-      console.log(
-        `Worker starting job for repoId: ${job.data.repositoryId}, branchId: ${job.data.branchIndexId}`,
-      );
+      console.info("[ingestion-worker] job:active", {
+        jobId: job.id,
+        branchIndexId: job.data.branchIndexId,
+        attempt: job.data.attempt,
+        repositoryId: job.data.repositoryId,
+      });
       // Orchestrate ingestion in this worker process (lightweight) but run each
       // file's fetch/chunk/stage in a short-lived child process so native/WASM
       // memory is reclaimed by the OS after every file (critical on 512MB).
       // This keeps at most one extra process alive at a time.
       try {
-        await processIngestionJob(job.data, deps);
+        await processIngestionJob(job.data, deps, typeof job.id === "string" ? job.id : undefined);
+        console.info("[ingestion-worker] job:returned", {
+          jobId: job.id,
+          branchIndexId: job.data.branchIndexId,
+          attempt: job.data.attempt,
+        });
       } catch (error) {
         // Revocation, suspension and removed access will never recover on a
         // retry. Preserve the message for failure reporting but stop BullMQ

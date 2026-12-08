@@ -7,10 +7,11 @@ import { processIngestionJob, processIngestionFile } from "./ingestionWorker.js"
 import type { IndexableFileEntry } from "../services/githubIngestionLimits.js";
 
 type RunnerPayload =
-  | { kind?: "job"; job: IngestionJob }
+  | { kind?: "job"; job: IngestionJob; jobId?: string }
   | {
       kind: "file";
       job: IngestionJob;
+      jobId?: string;
       processingToken: string;
       commitSha: string;
       file: IndexableFileEntry;
@@ -40,6 +41,8 @@ async function main(): Promise<unknown> {
       p.commitSha,
       p.file,
       p.cumulativeBytesBeforeFile,
+      undefined,
+      p.jobId,
     );
     return { ok: true, ...result };
   }
@@ -48,7 +51,11 @@ async function main(): Promise<unknown> {
     typeof payload === "object" && payload !== null && "job" in payload
       ? (payload as { job: IngestionJob }).job
       : (payload as IngestionJob);
-  await processIngestionJob(jobData);
+  const jobId =
+    typeof payload === "object" && payload !== null && "jobId" in payload && typeof (payload as { jobId?: unknown }).jobId === "string"
+      ? (payload as { jobId: string }).jobId
+      : undefined;
+  await processIngestionJob(jobData, undefined, jobId);
   return { ok: true };
 }
 
