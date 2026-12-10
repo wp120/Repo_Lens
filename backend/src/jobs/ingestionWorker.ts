@@ -813,6 +813,10 @@ export function startIngestionWorker(
 
   const concurrency = positiveIntegerEnv("REPOLENS_INGESTION_CONCURRENCY", 1);
 
+  logProcessMemory("ingestion:worker:create:before", {
+    queueName: "repository-ingestion",
+    concurrency,
+  });
   ingestionWorker = new Worker<IngestionJob>(
     "repository-ingestion",
     async (job: Job<IngestionJob>) => {
@@ -850,6 +854,10 @@ export function startIngestionWorker(
       lockDuration: 300_000,
     },
   );
+  logProcessMemory("ingestion:worker:create:after", {
+    queueName: "repository-ingestion",
+    concurrency,
+  });
 
   ingestionWorker.on("failed", (job, err) => {
     console.error(

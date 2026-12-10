@@ -1,5 +1,6 @@
 import { Queue } from "bullmq";
 import { createRedisConnection } from "../config/redis.js";
+import { logProcessMemory } from "../services/memoryLog.js";
 
 function positiveIntegerEnv(name: string, fallback: number): number {
   const raw = process.env[name];
@@ -29,6 +30,8 @@ export interface ChunkEmbeddingJob {
 }
 
 let chunkEmbeddingQueue: Queue<ChunkEmbeddingJob> | undefined;
+let chunkEmbeddingQueueReady: Promise<void> | undefined;
+let chunkEmbeddingBatchIndex = 0;
 
 export function enqueueChunkEmbeddings(
   job: ChunkEmbeddingJob,
@@ -37,17 +40,48 @@ export function enqueueChunkEmbeddings(
     return Promise.resolve();
   }
 
-  chunkEmbeddingQueue ??= new Queue<ChunkEmbeddingJob>("chunk-embedding", {
-    connection: createRedisConnection({
-      connectTimeout: 10_000,
-      retryStrategy: (attempt) =>
-        attempt > 3 ? null : Math.min(attempt * 250, 1000),
-    }),
-  });
+  const firstInitialization = chunkEmbeddingQueue === undefined;
+  const addContext = {
+    batchIndex: chunkEmbeddingBatchIndex + 1,
+    chunkCount: job.chunkIds.length,
+    branchIndexId: job.branchIndexId,
+    ingestionAttempt: job.ingestionAttempt,
+    firstInitialization,
+  };
 
-  const queue = chunkEmbeddingQueue;
-  return queue
-    .add("embed-batch", job, {
+  const run = async (): Promise<void> => {
+    if (!chunkEmbeddingQueue) {
+      const queueCreateContext = {
+        firstInitialization: true,
+        queueName: "chunk-embedding",
+      };
+      logProcessMemory("embedding:queue:create:before", queueCreateContext);
+      chunkEmbeddingQueue = new Queue<ChunkEmbeddingJob>("chunk-embedding", {
+        connection: createRedisConnection({
+          connectTimeout: 10_000,
+          retryStrategy: (attempt) =>
+            attempt > 3 ? null : Math.min(attempt * 250, 1000),
+        }),
+      });
+      logProcessMemory("embedding:queue:create:after", queueCreateContext);
+
+      chunkEmbeddingQueueReady = (async () => {
+        logProcessMemory("embedding:queue:waitUntilReady:before", queueCreateContext);
+        await chunkEmbeddingQueue!.waitUntilReady();
+        logProcessMemory("embedding:queue:waitUntilReady:after", queueCreateContext);
+      })().catch((error: unknown) => {
+        // Allow a later attempt to observe/init the same queue object state explicitly;
+        // queue creation itself is unchanged, only readiness tracking is reset.
+        chunkEmbeddingQueueReady = undefined;
+        throw error;
+      });
+    }
+
+    const queue = chunkEmbeddingQueue;
+    await chunkEmbeddingQueueReady;
+
+    logProcessMemory("embedding:queue:add:before", addContext);
+    await queue.add("embed-batch", job, {
       jobId: `chunk-${job.branchIndexId}-${job.ingestionAttempt}-${job.processingToken}-${job.chunkIds[0]}`,
       attempts: embeddingJobAttempts,
       backoff: {
@@ -56,27 +90,34 @@ export function enqueueChunkEmbeddings(
       },
       removeOnComplete: 100,
       removeOnFail: 100,
-    })
-    .then(() => undefined)
-    .catch(async (error: unknown) => {
-      if (chunkEmbeddingQueue === queue) {
-        chunkEmbeddingQueue = undefined;
-        try {
-          await queue.close();
-        } catch (closeError) {
-          console.error("Could not close failed chunk-embedding queue", {
-            error:
-              closeError instanceof Error
-                ? closeError.message
-                : "Unknown queue close error",
-          });
-        }
-      }
-      throw error;
     });
+    chunkEmbeddingBatchIndex = addContext.batchIndex;
+    logProcessMemory("embedding:queue:add:after", addContext);
+  };
+
+  return run().catch(async (error: unknown) => {
+    const queue = chunkEmbeddingQueue;
+    if (queue) {
+      // Preserve existing failure behavior: clear singleton and close failed queue.
+      chunkEmbeddingQueue = undefined;
+      chunkEmbeddingQueueReady = undefined;
+      try {
+        await queue.close();
+      } catch (closeError) {
+        console.error("Could not close failed chunk-embedding queue", {
+          error:
+            closeError instanceof Error
+              ? closeError.message
+              : "Unknown queue close error",
+        });
+      }
+    }
+    throw error;
+  });
 }
 
 export async function closeChunkEmbeddingQueue(): Promise<void> {
   await chunkEmbeddingQueue?.close();
   chunkEmbeddingQueue = undefined;
+  chunkEmbeddingQueueReady = undefined;
 }
