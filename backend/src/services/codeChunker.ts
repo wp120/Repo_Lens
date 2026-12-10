@@ -2,6 +2,7 @@ import { Parser, Language } from "web-tree-sitter";
 import { getWasmPath } from "tree-sitter-wasm";
 import { ingestionLimits } from "../config/ingestionLimits.js";
 import { estimateVoyageTokens } from "./tokenEstimator.js";
+import { logProcessMemory } from "./memoryLog.js";
 
 export interface CodeChunk {
   filePath: string;
@@ -77,6 +78,11 @@ export async function getTreeSitterParser(
       );
       language = await Language.load(wasmPath);
       loadedLanguages.set(grammarName, language);
+      logProcessMemory("chunker:grammar-loaded", {
+        component: "code-chunker",
+        grammar: grammarName,
+        loadedGrammarCount: loadedLanguages.size,
+      });
     }
 
     globalParser.setLanguage(language);

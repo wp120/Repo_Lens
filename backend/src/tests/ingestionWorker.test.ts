@@ -461,7 +461,15 @@ test("batch ingestion splits work into batches and keeps the branch ingesting", 
     commitSha: string;
     chunkIds: string[];
   }> = [];
+  let filesProcessedWhenFirstEnqueue: number | null = null;
+  let processedFiles = 0;
+  const originalChunker = deps.chunker;
+  deps.chunker = async (...args) => {
+    processedFiles += 1;
+    return originalChunker!(...args);
+  };
   deps.enqueueBatchEmbeddings = async (batch) => {
+    if (filesProcessedWhenFirstEnqueue === null) filesProcessedWhenFirstEnqueue = processedFiles;
     batches.push(batch);
   };
 
@@ -480,6 +488,65 @@ test("batch ingestion splits work into batches and keeps the branch ingesting", 
         batch.commitSha === "a".repeat(40),
     ),
   );
+  // Phase 2: no embedding enqueue may happen until all eligible files were processed.
+  assert.equal(processedFiles, 1);
+  assert.equal(filesProcessedWhenFirstEnqueue, 1);
+  const allIds = batches.flatMap((b) => b.chunkIds);
+  assert.equal(new Set(allIds).size, allIds.length);
+  assert.equal(allIds.length, 101);
+});
+
+test("does not enqueue embeddings during file loop and enqueues all staged IDs once after processing", async () => {
+  const prisma = new FakePrismaWorker();
+  prisma.branch = {
+    id: "branch-1",
+    repositoryId: "repo-1",
+    branchName: "main",
+    status: "queued",
+    ingestionAttempt: 1,
+    lastError: null,
+    processingToken: null,
+    repository: { owner: "sample-owner", name: "sample-repo" },
+  };
+  const chunkStore = new FakeChunkStore(prisma);
+  const deps = createTestDependencies({ prisma, chunkStore });
+  let processedFiles = 0;
+  let firstEnqueueAt: number | null = null;
+  deps.listIndexable = async function* () {
+    yield [
+      { path: "src/a.ts", size: 10, sha: "sha-a" },
+      { path: "src/b.ts", size: 10, sha: "sha-b" },
+      { path: "src/c.ts", size: 10, sha: "sha-c" },
+    ];
+  };
+  deps.fetchContent = async (_o, _r, sha) => `export const ${sha} = 1;`;
+  deps.chunker = async (filePath, _content, commitSha) => {
+    processedFiles += 1;
+    return Array.from({ length: 20 }, (_, index) => ({
+      filePath,
+      content: `${filePath}-${index}`,
+      startLine: index + 1,
+      endLine: index + 1,
+      language: "typescript",
+      symbolName: `sym-${index}`,
+      commitSha,
+    }));
+  };
+  const batches: string[][] = [];
+  deps.enqueueBatchEmbeddings = async (batch) => {
+    if (firstEnqueueAt === null) firstEnqueueAt = processedFiles;
+    batches.push([...batch.chunkIds]);
+  };
+
+  await processIngestionJob(jobData, deps);
+
+  assert.equal(processedFiles, 3); // every eligible file processed
+  assert.equal(firstEnqueueAt, 3); // no enqueue before file loop completed
+  assert.deepEqual(batches.map((b) => b.length), [50, 10]); // capped at 50, final can be smaller
+  const allIds = batches.flat();
+  assert.equal(allIds.length, 60);
+  assert.equal(new Set(allIds).size, 60); // enqueued exactly once
+  assert.deepEqual(chunkStore.savedChunks.map((c) => c.id).filter(Boolean).sort(), [...allIds].sort());
 });
 
 test("batch ingestion keeps the published structure until chunks are finalized", async () => {

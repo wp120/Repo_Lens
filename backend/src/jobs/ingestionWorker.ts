@@ -310,8 +310,9 @@ export async function processIngestionJob(
           });
           cumulativeBytes = fileResult.cumulativeBytes;
           stagedChunkCount += fileResult.chunkIds.length;
+          // Phase 1: collect IDs only. Enqueue after the full file loop (Phase 2)
+          // to avoid embedding/ingestion overlap on the 512MB instance.
           pendingBatchIds.push(...fileResult.chunkIds);
-          await flushEmbeddingBatch(false);
           logMemory("file:child-complete", {
             ...base,
             file: file.path,
@@ -371,7 +372,8 @@ export async function processIngestionJob(
           pendingBatchIds.push(chunk.id);
         }
         stagedChunkCount += fileChunks.length;
-        await flushEmbeddingBatch(false);
+        // Phase 1: collect IDs only. Enqueue after the full file loop (Phase 2)
+        // to avoid embedding/ingestion overlap on the 512MB instance.
         logMemory("file:staged", { ...base, file: file.path, chunkCount: fileChunks.length, stagedChunkCount });
       }
       // Release batch reference before next DB fetch.
