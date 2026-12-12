@@ -301,10 +301,18 @@ const jobData: IngestionJob = {
   attempt: 1,
 };
 
-function createFailureJob(state: "failed" | "waiting") {
+function createFailureJob(
+  state: "failed" | "waiting",
+  overrides: Partial<{
+    data: IngestionJob;
+    attemptsMade: number;
+    opts: { attempts: number };
+  }> = {},
+) {
   return {
     data: jobData,
     getState: async () => state,
+    ...overrides,
   };
 }
 
@@ -965,7 +973,7 @@ test("an intermediate BullMQ failure does not mark the branch failed", async () 
   };
 
   await handleIngestionJobFailure(
-    createFailureJob("waiting"),
+    createFailureJob("failed", { attemptsMade: 1, opts: { attempts: 3 } }),
     new Error("temporary failure"),
     prisma as unknown as IngestionWorkerDependencies["prisma"],
   );
@@ -973,6 +981,70 @@ test("an intermediate BullMQ failure does not mark the branch failed", async () 
   assert.equal(prisma.branch.status, "ingesting");
   assert.ok(prisma.branch.processingToken);
   assert.equal(prisma.branch.lastError, null);
+});
+
+test("deferred stalled failure is terminal before the retry budget is exhausted", async () => {
+  const prisma = new FakePrismaWorker();
+  prisma.branch = {
+    id: "branch-1",
+    repositoryId: "repo-1",
+    branchName: "main",
+    status: "queued",
+    ingestionAttempt: 1,
+    lastError: null,
+    processingToken: null,
+    repository: { owner: "sample-owner", name: "sample-repo" },
+  };
+
+  await handleIngestionJobFailure(
+    createFailureJob("failed", { attemptsMade: 1, opts: { attempts: 3 } }),
+    new UnrecoverableError("job stalled more than allowable limit"),
+    prisma as unknown as IngestionWorkerDependencies["prisma"],
+  );
+
+  assert.equal(prisma.branch.status, "failed");
+  assert.equal(
+    prisma.branch.lastError,
+    "job stalled more than allowable limit",
+  );
+  assert.equal(prisma.branch.processingToken, null);
+});
+
+test("terminal failure falls back when the ownership-guarded store cannot claim a queued branch", async () => {
+  const prisma = new FakePrismaWorker();
+  prisma.branch = {
+    id: "branch-1",
+    repositoryId: "repo-1",
+    branchName: "main",
+    status: "queued",
+    ingestionAttempt: 1,
+    lastError: null,
+    processingToken: null,
+    repository: { owner: "sample-owner", name: "sample-repo" },
+  };
+  const chunkStore = {
+    failIngestion: async () => false,
+  } as unknown as CodeChunkStore;
+
+  await handleIngestionJobFailure(
+    createFailureJob("failed", {
+      data: {
+        ...jobData,
+        processingToken: "00000000-0000-4000-8000-000000000001",
+      },
+      attemptsMade: 1,
+      opts: { attempts: 3 },
+    }),
+    new UnrecoverableError("job stalled more than allowable limit"),
+    prisma as unknown as IngestionWorkerDependencies["prisma"],
+    chunkStore,
+  );
+
+  assert.equal(prisma.branch.status, "failed");
+  assert.equal(
+    prisma.branch.lastError,
+    "job stalled more than allowable limit",
+  );
 });
 
 test("terminal stalled-job failure marks only the current non-ready attempt failed", async () => {

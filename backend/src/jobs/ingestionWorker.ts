@@ -744,9 +744,17 @@ export async function handleIngestionJobFailure(
   // BullMQ emits `failed` for every failed attempt. Only a terminal failure
   // may mark the branch failed and remove its staged data; intermediate
   // failures leave ownership intact for the next retry.
+  //
+  // Deferred failures such as "job stalled more than allowable limit" are
+  // reported as an UnrecoverableError without consuming the remaining retry
+  // budget, so the attempt counter must not be used to decide whether they are
+  // terminal. Otherwise the job is gone but the branch stays queued/ingesting
+  // forever and the dashboard keeps showing it as pending.
   const attemptsMade = job.attemptsMade ?? 1;
   const configuredAttempts = job.opts?.attempts ?? 1;
-  if (attemptsMade < configuredAttempts) {
+  const isUnrecoverable =
+    error instanceof UnrecoverableError || error.name === "UnrecoverableError";
+  if (!isUnrecoverable && attemptsMade < configuredAttempts) {
     return;
   }
 
@@ -760,13 +768,17 @@ export async function handleIngestionJobFailure(
       job.data.processingToken,
       failureMessage,
     );
-    if (!transitioned) {
-      console.info("Ignoring stale terminal ingestion failure", {
-        branchIndexId: job.data.branchIndexId,
-        attempt: job.data.attempt,
-      });
+    if (transitioned) {
+      return;
     }
-    return;
+    // The ownership-guarded store only claims a branch that is currently
+    // `ingesting` with this token. A job that stalled before it was ever
+    // claimed is still `queued` (and has no token), so fall through to the
+    // attempt-guarded update below instead of leaving it pending forever.
+    console.info("Terminal ingestion failure did not own staged state", {
+      branchIndexId: job.data.branchIndexId,
+      attempt: job.data.attempt,
+    });
   }
 
   const failed = await db.branchIndex.updateMany({
