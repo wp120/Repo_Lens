@@ -212,10 +212,10 @@ For production:
 | `POST`   | `/api/auth/logout`                  | End a session                             |
 | `GET`    | `/api/auth/me`                      | Get the current user                      |
 | `GET`    | `/api/auth/csrf`                    | Get a session CSRF token                  |
-| `GET`    | `/api/integrations/github/connect`  | Start GitHub authorization (redirect)     |
+| `GET`    | `/api/integrations/github/connect`  | Start GitHub authorization (redirect or `{ authorizationUrl }` when `Accept: application/json`) |
 | `GET`    | `/api/integrations/github/callback` | Complete GitHub authorization             |
 | `GET`    | `/api/integrations/github/status`   | Get GitHub connection and installation status |
-| `GET`    | `/api/integrations/github/install`  | Start a verified GitHub App installation   |
+| `GET`    | `/api/integrations/github/install`  | Start a verified GitHub App installation (redirect or `{ installationUrl }` when `Accept: application/json`) |
 | `GET`    | `/api/integrations/github/setup`    | GitHub App Setup URL callback              |
 | `DELETE` | `/api/integrations/github`          | Disconnect the GitHub account             |
 | `GET`    | `/api/repositories`                 | List accessible repositories and branches |
@@ -229,6 +229,8 @@ For production:
 | `POST`   | `/api/conversations/:id/messages`   | Send a user message                       |
 
 Repository and conversation routes require authentication. Most state-changing routes also require the session CSRF token.
+
+The two GitHub flow start routes (`/connect` and `/install`) redirect browsers to GitHub. When called with `Accept: application/json` they return `{ authorizationUrl }` or `{ installationUrl }` instead, so the SPA can obtain the URL through an authenticated background request and then navigate itself. This keeps the flow working when the frontend and API are on different sites and the browser does not attach the session cookie to a cross-site top-level navigation.
 
 ## Environment variables
 

@@ -517,6 +517,26 @@ test("unauthenticated connect, status, and disconnect requests are rejected", as
   assert.equal(calls.disconnect.length, 0);
 });
 
+test("connect returns the authorization URL to API clients instead of redirecting", async () => {
+  const { controller, calls, next } = controllerHarness();
+  const response = new FakeResponse();
+  await controller.start(
+    {
+      session: { userId: "user-a" },
+      get: (name: string) =>
+        name === "accept" ? "application/json" : undefined,
+    } as unknown as Request,
+    response as unknown as Response,
+    next,
+  );
+  assert.equal(response.statusCode, 200);
+  assert.equal(response.location, "");
+  assert.deepEqual(response.body, {
+    authorizationUrl: "https://github.com/login/oauth/authorize",
+  });
+  assert.deepEqual(calls.start, ["user-a"]);
+});
+
 test("authenticated disconnect uses the session user and returns 204", async () => {
   const { controller, calls, next } = controllerHarness();
   const response = new FakeResponse();

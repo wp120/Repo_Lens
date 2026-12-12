@@ -23,14 +23,16 @@ export const githubIntegrationService = {
     );
   },
 
-  connectUrl(): string {
-    const base = import.meta.env.VITE_API_URL ?? "";
-    return `${base}/api/integrations/github/connect`;
+  authorizationUrl(): Promise<string> {
+    return apiRequest<{ authorizationUrl: string }>(
+      "/api/integrations/github/connect",
+    ).then(({ authorizationUrl }) => authorizationUrl);
   },
 
-  installUrl(): string {
-    const base = import.meta.env.VITE_API_URL ?? "";
-    return `${base}/api/integrations/github/install`;
+  installationUrl(): Promise<string> {
+    return apiRequest<{ installationUrl: string }>(
+      "/api/integrations/github/install",
+    ).then(({ installationUrl }) => installationUrl);
   },
 
   disconnect(): Promise<void> {

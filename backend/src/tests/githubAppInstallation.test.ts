@@ -714,6 +714,52 @@ test("controller redirects to GitHub, enforces authentication, and maps outcomes
   );
 });
 
+test("controller returns the installation URL and errors to API clients", async () => {
+  const h = harness();
+  const controller = createGitHubAppInstallationController(
+    h.service,
+    "http://127.0.0.1:5173",
+  );
+  const apiRequest = {
+    session: { userId: USER_ID },
+    get: (name: string) => (name === "accept" ? "application/json" : undefined),
+  } as unknown as Request;
+
+  const started = new FakeResponse();
+  await controller.start(
+    apiRequest,
+    started as unknown as Response,
+    throwingNext as never,
+  );
+  await flush();
+  assert.equal(started.statusCode, 200);
+  assert.equal(started.redirectedTo, null);
+  const installationUrl = (started.body as { installationUrl: string })
+    .installationUrl;
+  assert.match(
+    installationUrl,
+    /^https:\/\/github\.com\/apps\/repolens\/installations\/new\?state=/,
+  );
+
+  const disconnected = harness({ connectionRows: [] });
+  const disconnectedController = createGitHubAppInstallationController(
+    disconnected.service,
+    "http://127.0.0.1:5173",
+  );
+  const rejected = new FakeResponse();
+  await disconnectedController.start(
+    apiRequest,
+    rejected as unknown as Response,
+    throwingNext as never,
+  );
+  await flush();
+  assert.equal(rejected.statusCode, 400);
+  assert.deepEqual(rejected.body, {
+    error: "GitHub App installation could not be started.",
+    outcome: "not_connected",
+  });
+});
+
 test("token service failures are mapped without leaking credentials", async () => {
   const h = harness({
     tokenError: new Error("secret-token-error"),

@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 import { Icon } from "../components/Icon";
+import { ApiError } from "../services/apiClient";
 import {
   githubIntegrationService,
   type GitHubConnectionStatus,
@@ -67,13 +68,30 @@ function formatInstallation(installation: GitHubInstallationStatus): string {
   return `@${installation.accountLogin} (${accountType})`;
 }
 
+function installOutcomeMessage(reason: unknown): string | null {
+  if (!(reason instanceof ApiError)) return null;
+  const payload = reason.payload;
+  const outcome =
+    typeof payload === "object" && payload !== null && "outcome" in payload
+      ? (payload as { outcome?: unknown }).outcome
+      : undefined;
+  if (typeof outcome !== "string") return null;
+  return INSTALL_RESULT_MESSAGES[outcome] ?? null;
+}
+
 export function SettingsPage() {
   const [searchParams] = useSearchParams();
   const result = searchParams.get("github");
   const installResult = searchParams.get("install");
   const [status, setStatus] = useState<GitHubConnectionStatus | null>(null);
   const [loadError, setLoadError] = useState("");
-  const [actionError, setActionError] = useState("");
+  const [actionError, setActionError] = useState<{
+    title: string;
+    message: string;
+  } | null>(null);
+  const [pendingAction, setPendingAction] = useState<
+    "connect" | "install" | null
+  >(null);
   const [isDisconnecting, setDisconnecting] = useState(false);
 
   useEffect(() => {
@@ -100,19 +118,46 @@ export function SettingsPage() {
     };
   }, []);
 
+  async function startGitHubFlow(flow: "connect" | "install") {
+    setActionError(null);
+    setPendingAction(flow);
+    try {
+      const url =
+        flow === "connect"
+          ? await githubIntegrationService.authorizationUrl()
+          : await githubIntegrationService.installationUrl();
+      window.location.assign(url);
+    } catch (reason) {
+      setPendingAction(null);
+      setActionError({
+        title:
+          flow === "connect"
+            ? "Could not start GitHub authorization"
+            : "Could not start GitHub App installation",
+        message:
+          installOutcomeMessage(reason) ??
+          (reason instanceof Error
+            ? reason.message
+            : "The request could not be completed."),
+      });
+    }
+  }
+
   async function handleDisconnect() {
     if (!window.confirm("Disconnect your GitHub account?")) return;
-    setActionError("");
+    setActionError(null);
     setDisconnecting(true);
     try {
       await githubIntegrationService.disconnect();
       setStatus(DISCONNECTED);
     } catch (reason) {
-      setActionError(
-        reason instanceof Error
-          ? reason.message
-          : "Could not disconnect GitHub.",
-      );
+      setActionError({
+        title: "Could not disconnect GitHub",
+        message:
+          reason instanceof Error
+            ? reason.message
+            : "Could not disconnect GitHub.",
+      });
     } finally {
       setDisconnecting(false);
     }
@@ -176,8 +221,8 @@ export function SettingsPage() {
         )}
         {actionError && (
           <div className="request-error" role="alert">
-            <strong>Could not disconnect GitHub</strong>
-            <span>{actionError}</span>
+            <strong>{actionError.title}</strong>
+            <span>{actionError.message}</span>
           </div>
         )}
 
@@ -217,37 +262,49 @@ export function SettingsPage() {
             <div className="settings-actions">
               {needsReconnection ? (
                 <>
-                  <a
+                  <button
                     className="button-primary"
-                    href={githubIntegrationService.connectUrl()}
+                    disabled={pendingAction !== null}
+                    onClick={() => void startGitHubFlow("connect")}
+                    type="button"
                   >
                     <Icon name="github" />
-                    Reconnect GitHub
-                  </a>
+                    {pendingAction === "connect"
+                      ? "Redirecting…"
+                      : "Reconnect GitHub"}
+                  </button>
                   <span className="settings-empty">
                     Reconnect GitHub before installing the GitHub App.
                   </span>
                 </>
               ) : activeInstallations.length > 0 ? (
-                <a
+                <button
                   className="button-secondary"
-                  href={githubIntegrationService.installUrl()}
+                  disabled={pendingAction !== null}
+                  onClick={() => void startGitHubFlow("install")}
+                  type="button"
                 >
                   <Icon name="external" />
-                  Manage installation
-                </a>
+                  {pendingAction === "install"
+                    ? "Redirecting…"
+                    : "Manage installation"}
+                </button>
               ) : (
-                <a
+                <button
                   className="button-primary"
-                  href={githubIntegrationService.installUrl()}
+                  disabled={pendingAction !== null}
+                  onClick={() => void startGitHubFlow("install")}
+                  type="button"
                 >
                   <Icon name="external" />
-                  Install GitHub App
-                </a>
+                  {pendingAction === "install"
+                    ? "Redirecting…"
+                    : "Install GitHub App"}
+                </button>
               )}
               <button
                 className="button-secondary"
-                disabled={isDisconnecting}
+                disabled={isDisconnecting || pendingAction !== null}
                 onClick={() => void handleDisconnect()}
                 type="button"
               >
@@ -262,13 +319,17 @@ export function SettingsPage() {
               GitHub App.
             </p>
             <div className="settings-actions">
-              <a
+              <button
                 className="button-primary"
-                href={githubIntegrationService.connectUrl()}
+                disabled={pendingAction !== null}
+                onClick={() => void startGitHubFlow("connect")}
+                type="button"
               >
                 <Icon name="github" />
-                Connect GitHub
-              </a>
+                {pendingAction === "connect"
+                  ? "Redirecting…"
+                  : "Connect GitHub"}
+              </button>
             </div>
           </div>
         )}

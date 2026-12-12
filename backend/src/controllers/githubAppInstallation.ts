@@ -1,4 +1,5 @@
 import type { RequestHandler } from "express";
+import { requestPrefersJson } from "../middleware/requestPrefersJson.js";
 import {
   createGitHubAppInstallationService,
   InstallationFlowError,
@@ -37,9 +38,22 @@ export function createGitHubAppInstallationController(
 
       void service
         .startInstallation(userId)
-        .then(({ installationUrl }) => response.redirect(302, installationUrl))
+        .then(({ installationUrl }) => {
+          if (requestPrefersJson(request)) {
+            response.json({ installationUrl });
+            return;
+          }
+          response.redirect(302, installationUrl);
+        })
         .catch((error: unknown) => {
           if (error instanceof InstallationFlowError) {
+            if (requestPrefersJson(request)) {
+              response.status(error.outcome === "conflict" ? 409 : 400).json({
+                error: "GitHub App installation could not be started.",
+                outcome: error.outcome,
+              });
+              return;
+            }
             response.redirect(
               302,
               settingsRedirect(frontendOrigin, error.outcome),

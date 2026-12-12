@@ -2,6 +2,17 @@ interface CsrfResponse {
   csrfToken: string;
 }
 
+export class ApiError extends Error {
+  constructor(
+    message: string,
+    readonly status: number,
+    readonly payload: unknown,
+  ) {
+    super(message);
+    this.name = "ApiError";
+  }
+}
+
 export async function apiRequest<T>(
   path: string,
   init: RequestInit = {},
@@ -25,7 +36,7 @@ export async function apiRequest<T>(
       typeof payload.error === "string"
         ? payload.error
         : "The request could not be completed.";
-    throw new Error(message);
+    throw new ApiError(message, response.status, payload);
   }
   return payload as T;
 }

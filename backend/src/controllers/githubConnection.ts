@@ -1,4 +1,5 @@
 import type { RequestHandler } from "express";
+import { requestPrefersJson } from "../middleware/requestPrefersJson.js";
 import { prismaUserInstallationReader } from "../services/githubAppInstallationStatus.js";
 import {
   createGitHubConnectionService,
@@ -40,9 +41,13 @@ export function createGitHubConnectionController(
 
       void service
         .startAuthorization(userId)
-        .then(({ authorizationUrl }) =>
-          response.redirect(302, authorizationUrl),
-        )
+        .then(({ authorizationUrl }) => {
+          if (requestPrefersJson(request)) {
+            response.json({ authorizationUrl });
+            return;
+          }
+          response.redirect(302, authorizationUrl);
+        })
         .catch(next);
     },
 
