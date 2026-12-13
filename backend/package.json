@@ -12,6 +12,7 @@
     "test": "tsx --test src/tests/*.test.ts eval/*.test.ts",
     "test:eval": "tsx --test eval/*.test.ts",
     "eval": "tsx eval/run.ts",
+    "provision:demo-accounts": "npm run prisma:generate && tsx scripts/provisionDemoAccounts.ts",
     "start": "node --expose-gc --max-old-space-size=384 dist/server.js",
     "start:ingestion-worker": "node --expose-gc --max-old-space-size=384 dist/ingestionWorkerMain.js",
     "start:embedding-worker": "node --expose-gc --max-old-space-size=384 dist/embeddingWorkerMain.js",

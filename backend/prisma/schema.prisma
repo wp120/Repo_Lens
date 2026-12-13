@@ -13,6 +13,7 @@ model User {
   email        String                @unique @db.VarChar(320)
   passwordHash String                @map("password_hash") @db.VarChar(255)
   createdAt    DateTime              @default(now()) @map("created_at") @db.Timestamptz(6)
+  isDemo       Boolean               @default(false) @map("is_demo")
   branchAccess     UserBranchAccess[]
   ingestions       UserBranchIngestion[]
   conversations         Conversation[]
