@@ -3,11 +3,13 @@ import { NavLink, useNavigate } from "react-router-dom";
 import type { Repository, RepositoryBranch } from "../types/app";
 import { Icon } from "./Icon";
 import { conversationService } from "../services/conversationService";
+import { DEMO_RESTRICTED_MESSAGE } from "../config/demo";
 
 interface AppSidebarProps {
   repositories: Repository[];
   onRepositoriesChange: (repositories: Repository[]) => void;
   onAddRepository: () => void;
+  demoRestricted: boolean;
   isOpen: boolean;
   onClose: () => void;
 }
@@ -16,12 +18,21 @@ export function AppSidebar({
   repositories,
   onRepositoriesChange,
   onAddRepository,
+  demoRestricted,
   isOpen,
   onClose,
 }: AppSidebarProps) {
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   const [notice, setNotice] = useState("");
   const navigate = useNavigate();
+
+  function handleAddRepository() {
+    if (demoRestricted) {
+      setNotice(DEMO_RESTRICTED_MESSAGE);
+      return;
+    }
+    onAddRepository();
+  }
 
   async function createConversation(branch: RepositoryBranch) {
     setNotice("");
@@ -79,7 +90,9 @@ export function AppSidebar({
 
   function removeBranch(branchName: string) {
     setNotice(
-      `${branchName} was not removed. Branch management is not connected yet.`,
+      demoRestricted
+        ? DEMO_RESTRICTED_MESSAGE
+        : `${branchName} was not removed. Branch management is not connected yet.`,
     );
   }
 
@@ -113,7 +126,7 @@ export function AppSidebar({
           <button
             aria-label="Add repository"
             className="icon-button tiny-icon-button"
-            onClick={onAddRepository}
+            onClick={handleAddRepository}
             type="button"
           >
             <Icon name="add" />
@@ -239,7 +252,7 @@ export function AppSidebar({
               <p>No repositories connected.</p>
               <button
                 className="text-button"
-                onClick={onAddRepository}
+                onClick={handleAddRepository}
                 type="button"
               >
                 Add your first repository
@@ -263,7 +276,7 @@ export function AppSidebar({
           )}
           <button
             className="sidebar-link add-repository-button"
-            onClick={onAddRepository}
+            onClick={handleAddRepository}
             type="button"
           >
             <Icon name="add" />

@@ -13,3 +13,7 @@ export const registrationRateLimiter = rateLimit({
   ...rateLimitOptions,
   limit: 5,
 });
+export const demoRateLimiter = rateLimit({
+  ...rateLimitOptions,
+  message: { error: "Too many demo attempts. Try again later." },
+});

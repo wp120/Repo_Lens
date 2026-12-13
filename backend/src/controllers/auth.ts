@@ -1,31 +1,61 @@
-import type { RequestHandler } from "express";
+import type { NextFunction, Request, RequestHandler } from "express";
 import {
   getSessionCookieOptions,
   sessionCookieName,
 } from "../config/session.js";
+import { demoAccountConfig } from "../config/demoAccounts.js";
 import { Prisma } from "../generated/prisma/client.js";
-import { findSessionUser, loginUser, registerUser } from "../services/auth.js";
+import {
+  DemoAccountRestrictedError,
+  establishSession,
+  findSessionUser,
+  loginUser,
+  registerUser,
+  toPublicUser,
+  type PublicUser,
+} from "../services/auth.js";
 import { credentialsSchema } from "../services/authValidation.js";
+import {
+  allocateDemoAccount,
+  checkDemoLease,
+  releaseDemoLease,
+} from "../services/demoAccounts.js";
 
 export const getCurrentUser: RequestHandler = async (
   request,
   response,
   next,
 ) => {
+  const demo = { enabled: demoAccountConfig.restrictDemoAccounts };
+
   try {
     if (!request.session.userId) {
-      response.status(200).json({ user: null });
+      response.status(200).json({ user: null, demo });
       return;
     }
-    const user = await findSessionUser(request.session.userId);
-    if (!user) {
-      request.session.destroy((error) => {
-        if (error) next(error);
-        else response.status(200).json({ user: null });
-      });
+
+    const sessionUser = await findSessionUser(request.session.userId);
+    if (!sessionUser) {
+      destroySession(request, next, () =>
+        response.status(200).json({ user: null, demo }),
+      );
       return;
     }
-    response.json({ user });
+
+    const leaseStatus = await checkDemoLease(
+      sessionUser,
+      request.session.demoLeaseId,
+    );
+    if (leaseStatus === "invalid") {
+      destroySession(request, next, () =>
+        response
+          .status(200)
+          .json({ user: null, demo, sessionEnded: "demo_expired" }),
+      );
+      return;
+    }
+
+    response.json({ user: toPublicUser(sessionUser), demo });
   } catch (error) {
     next(error);
   }
@@ -84,17 +114,115 @@ export const login: RequestHandler = async (request, response, next) => {
     }
     response.json({ user });
   } catch (error) {
+    if (error instanceof DemoAccountRestrictedError) {
+      response.status(403).json({
+        error: error.message,
+        code: "DEMO_ACCOUNT_RESTRICTED",
+      });
+      return;
+    }
     next(error);
   }
 };
 
-export const logout: RequestHandler = (request, response, next) => {
-  request.session.destroy((error) => {
-    if (error) {
-      next(error);
+export const startDemo: RequestHandler = async (request, response, next) => {
+  if (!demoAccountConfig.restrictDemoAccounts) {
+    response
+      .status(404)
+      .json({ error: "Demo mode is not enabled.", code: "DEMO_DISABLED" });
+    return;
+  }
+
+  try {
+    const existing = await findReusableDemoSession(request);
+    if (existing) {
+      response.json({ user: existing });
       return;
     }
-    response.clearCookie(sessionCookieName, getSessionCookieOptions());
-    response.status(204).end();
-  });
+
+    const allocation = await allocateDemoAccount();
+    if (!allocation) {
+      response.setHeader("Retry-After", "60");
+      response.status(503).json({
+        error: "All demo accounts are in use. Try again in a few minutes.",
+        code: "DEMO_UNAVAILABLE",
+      });
+      return;
+    }
+
+    try {
+      await establishSession(request, allocation.userId, {
+        demoLeaseId: allocation.leaseId,
+      });
+    } catch (error) {
+      await releaseDemoLease(allocation.userId, allocation.leaseId).catch(
+        () => undefined,
+      );
+      throw error;
+    }
+
+    const sessionUser = await findSessionUser(allocation.userId);
+    if (!sessionUser) {
+      await releaseDemoLease(allocation.userId, allocation.leaseId).catch(
+        () => undefined,
+      );
+      response.status(503).json({
+        error: "All demo accounts are in use. Try again in a few minutes.",
+        code: "DEMO_UNAVAILABLE",
+      });
+      return;
+    }
+
+    response.json({ user: toPublicUser(sessionUser) });
+  } catch (error) {
+    next(error);
+  }
 };
+
+export const logout: RequestHandler = async (request, response, next) => {
+  const userId = request.session.userId;
+  const leaseId = request.session.demoLeaseId;
+
+  try {
+    if (userId && leaseId) {
+      // Best effort: a failed release must not prevent the session ending.
+      await releaseDemoLease(userId, leaseId).catch(() => undefined);
+    }
+
+    request.session.destroy((error) => {
+      if (error) {
+        next(error);
+        return;
+      }
+      response.clearCookie(sessionCookieName, getSessionCookieOptions());
+      response.status(204).end();
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+async function findReusableDemoSession(
+  request: Request,
+): Promise<PublicUser | null> {
+  const userId = request.session.userId;
+  const leaseId = request.session.demoLeaseId;
+  if (!userId || !leaseId) return null;
+
+  const sessionUser = await findSessionUser(userId);
+  if (!sessionUser || !sessionUser.isDemo) return null;
+
+  const leaseStatus = await checkDemoLease(sessionUser, leaseId);
+  return leaseStatus === "ok" ? toPublicUser(sessionUser) : null;
+}
+
+function destroySession(
+  request: Request,
+  next: NextFunction,
+  onDestroyed: () => void,
+): void {
+  request.session.destroy((error) => {
+    if (error) next(error);
+    else onDestroyed();
+  });
+}

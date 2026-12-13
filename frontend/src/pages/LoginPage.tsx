@@ -3,11 +3,14 @@ import { Link, Navigate, useLocation, useNavigate } from "react-router-dom";
 import { useAuth } from "../hooks/useAuth";
 import { AuthPageFrame } from "../components/AuthPageFrame";
 
+type PendingAction = "signin" | "demo" | null;
+
 export function LoginPage() {
-  const { user, signIn, isLoading, error } = useAuth();
+  const { user, signIn, startDemo, isLoading, error, demoEnabled } = useAuth();
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [localError, setLocalError] = useState("");
+  const [pending, setPending] = useState<PendingAction>(null);
   const navigate = useNavigate();
   const location = useLocation();
   const destination =
@@ -18,6 +21,7 @@ export function LoginPage() {
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     setLocalError("");
+    setPending("signin");
     try {
       await signIn(email, password);
       navigate(destination, { replace: true });
@@ -25,6 +29,23 @@ export function LoginPage() {
       setLocalError(
         reason instanceof Error ? reason.message : "Could not sign in.",
       );
+    } finally {
+      setPending(null);
+    }
+  }
+
+  async function handleDemo() {
+    setLocalError("");
+    setPending("demo");
+    try {
+      await startDemo();
+      navigate("/dashboard", { replace: true });
+    } catch (reason) {
+      setLocalError(
+        reason instanceof Error ? reason.message : "Could not start the demo.",
+      );
+    } finally {
+      setPending(null);
     }
   }
 
@@ -61,12 +82,32 @@ export function LoginPage() {
         )}
         <button
           className="button-primary auth-submit"
-          disabled={isLoading}
+          disabled={isLoading || pending !== null}
           type="submit"
         >
-          {isLoading ? "Signing in…" : "Sign in"}
+          {pending === "signin" ? "Signing in…" : "Sign in"}
         </button>
       </form>
+
+      {demoEnabled && (
+        <>
+          <div className="auth-divider">
+            <span>or</span>
+          </div>
+          <button
+            className="button-secondary auth-demo"
+            disabled={isLoading || pending !== null}
+            onClick={() => void handleDemo()}
+            type="button"
+          >
+            {pending === "demo" ? "Starting demo…" : "Try Demo"}
+          </button>
+          <p className="auth-demo-note">
+            Explore pre-indexed repositories without creating an account.
+          </p>
+        </>
+      )}
+
       <p className="auth-switch">
         New to RepoLens? <Link to="/register">Create an account</Link>
       </p>

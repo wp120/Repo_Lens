@@ -1,6 +1,8 @@
 import { useEffect, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 import { Icon } from "../components/Icon";
+import { DEMO_RESTRICTED_MESSAGE } from "../config/demo";
+import { useAuth } from "../hooks/useAuth";
 import { ApiError } from "../services/apiClient";
 import {
   githubIntegrationService,
@@ -81,6 +83,8 @@ function installOutcomeMessage(reason: unknown): string | null {
 
 export function SettingsPage() {
   const [searchParams] = useSearchParams();
+  const { user, demoEnabled } = useAuth();
+  const demoRestricted = Boolean(user?.isDemo && demoEnabled);
   const result = searchParams.get("github");
   const installResult = searchParams.get("install");
   const [status, setStatus] = useState<GitHubConnectionStatus | null>(null);
@@ -119,6 +123,10 @@ export function SettingsPage() {
   }, []);
 
   async function startGitHubFlow(flow: "connect" | "install") {
+    if (demoRestricted) {
+      setActionError({ title: "Demo mode", message: DEMO_RESTRICTED_MESSAGE });
+      return;
+    }
     setActionError(null);
     setPendingAction(flow);
     try {
@@ -144,6 +152,10 @@ export function SettingsPage() {
   }
 
   async function handleDisconnect() {
+    if (demoRestricted) {
+      setActionError({ title: "Demo mode", message: DEMO_RESTRICTED_MESSAGE });
+      return;
+    }
     if (!window.confirm("Disconnect your GitHub account?")) return;
     setActionError(null);
     setDisconnecting(true);
@@ -196,6 +208,12 @@ export function SettingsPage() {
             <p>Connect your GitHub account to authorize future integrations.</p>
           </div>
         </div>
+
+        {demoRestricted && (
+          <div className="settings-notice pending" role="status">
+            {DEMO_RESTRICTED_MESSAGE}
+          </div>
+        )}
 
         {result && RESULT_MESSAGES[result] && (
           <div

@@ -3,18 +3,21 @@ import { githubAppInstallationController } from "../controllers/githubAppInstall
 import { githubConnectionController } from "../controllers/githubConnection.js";
 import { requireCsrf } from "../middleware/csrf.js";
 import { requireAuth } from "../middleware/requireAuth.js";
+import { requireNonDemo } from "../middleware/requireNonDemo.js";
 
 export const githubConnectionRouter = Router();
 
 githubConnectionRouter.get(
   "/connect",
   requireAuth,
+  requireNonDemo,
   githubConnectionController.start,
 );
 githubConnectionRouter.get("/callback", githubConnectionController.callback);
 githubConnectionRouter.get(
   "/install",
   requireAuth,
+  requireNonDemo,
   githubAppInstallationController.start,
 );
 githubConnectionRouter.get("/setup", githubAppInstallationController.callback);
@@ -27,5 +30,6 @@ githubConnectionRouter.delete(
   "/",
   requireAuth,
   requireCsrf,
+  requireNonDemo,
   githubConnectionController.disconnect,
 );

@@ -194,6 +194,14 @@ Private submissions reuse the same ingestion pipeline. The pre-enqueue limit che
 
 Revocation, suspension, and removed repository access permanently fail the attempt: staged data is cleaned up under the attempt/processing-token guard while the previously published index stays active, and BullMQ does not retry. Network errors, 5xx responses, and rate limits remain retryable with bounded exponential backoff (`REPOLENS_INGESTION_ATTEMPTS`, `REPOLENS_INGESTION_BACKOFF_MS`). Access tokens and App credentials are never placed in job payloads, the database, or logs.
 
+### Recruiter demo mode
+
+RepoLens ships six pre-provisioned demo accounts (`User.isDemo`). Set `RESTRICT_DEMO_ACCOUNTS=true` to expose the **Try Demo** button and the `POST /api/auth/demo` endpoint; leave it `false` and demo accounts behave like ordinary accounts while the endpoint returns `404`.
+
+The demo endpoint claims one of the demo accounts with an atomic PostgreSQL `FOR UPDATE SKIP LOCKED` update, clears that account's previous conversations in the same transaction, and stores a per-visitor lease ID in the session. The database columns `demo_lease_id` and `demo_lease_expires_at` are the source of truth, so an old browser session is rejected when the account is reassigned — no session keys need to be scanned in Redis. Leases last `DEMO_LEASE_MINUTES` (default 30) and renew while in use when less than `DEMO_LEASE_RENEW_MINUTES` (default 10) remains. If every demo account is leased, the endpoint returns `503 DEMO_UNAVAILABLE` with `Retry-After: 60`.
+
+While restricted, demo accounts cannot be used through the regular login form and cannot add or remove repositories or connect, install, or disconnect GitHub. Those routes return `403 DEMO_RESTRICTED`; conversations remain fully usable. Demo sessions end on explicit logout or when the lease is reassigned or expires.
+
 For production:
 
 - Serve both frontend and API over HTTPS.
@@ -209,8 +217,9 @@ For production:
 | `GET`    | `/api/health`                       | API and dependency health                 |
 | `POST`   | `/api/auth/register`                | Register an account                       |
 | `POST`   | `/api/auth/login`                   | Start a session                           |
-| `POST`   | `/api/auth/logout`                  | End a session                             |
-| `GET`    | `/api/auth/me`                      | Get the current user                      |
+| `POST`   | `/api/auth/demo`                    | Start or resume a demo session (404 when disabled) |
+| `POST`   | `/api/auth/logout`                  | End a session and release a demo lease    |
+| `GET`    | `/api/auth/me`                      | Get the current user and demo availability |
 | `GET`    | `/api/auth/csrf`                    | Get a session CSRF token                  |
 | `GET`    | `/api/integrations/github/connect`  | Start GitHub authorization (redirect or `{ authorizationUrl }` when `Accept: application/json`) |
 | `GET`    | `/api/integrations/github/callback` | Complete GitHub authorization             |
@@ -264,6 +273,10 @@ The following variables are available in `.env.example`. Provider-specific value
 | `AI_CHAT_MODEL`                  | Chat model identifier                                            |
 | `AI_EMBEDDING_MODEL`             | Embedding model identifier, if used by provider configuration    |
 | `AI_BASE_URL`                    | Optional OpenAI-compatible provider base URL                     |
+| `DEMO_ACCOUNT_PASSWORD`          | Shared password for the provisioned demo accounts                |
+| `RESTRICT_DEMO_ACCOUNTS`         | Restricts demo accounts to the Try Demo flow (default: false)    |
+| `DEMO_LEASE_MINUTES`             | Demo lease length in minutes (default: 30)                       |
+| `DEMO_LEASE_RENEW_MINUTES`       | Remaining lease time that triggers renewal in minutes (default: 10) |
 
 Ingestion limits and retrieval tuning can also be configured with environment variables. See `backend/src/config/ingestionLimits.ts`, `backend/src/config/voyageRateLimits.ts`, and [background jobs](backend/src/jobs/README.md) for defaults.
 

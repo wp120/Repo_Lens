@@ -1,6 +1,17 @@
+import { SESSION_EXPIRED_EVENT } from "../config/demo";
+
 interface CsrfResponse {
   csrfToken: string;
 }
+
+const SESSION_EXEMPT_PATHS = new Set([
+  "/api/auth/csrf",
+  "/api/auth/login",
+  "/api/auth/register",
+  "/api/auth/demo",
+  "/api/auth/me",
+  "/api/auth/logout",
+]);
 
 export class ApiError extends Error {
   constructor(
@@ -36,6 +47,11 @@ export async function apiRequest<T>(
       typeof payload.error === "string"
         ? payload.error
         : "The request could not be completed.";
+    if (response.status === 401 && !SESSION_EXEMPT_PATHS.has(path)) {
+      window.dispatchEvent(
+        new CustomEvent(SESSION_EXPIRED_EVENT, { detail: { message } }),
+      );
+    }
     throw new ApiError(message, response.status, payload);
   }
   return payload as T;

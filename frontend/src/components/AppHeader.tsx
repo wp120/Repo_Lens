@@ -8,10 +8,11 @@ export function AppHeader({
 }: {
   onToggleSidebar: () => void;
 }) {
-  const { user, signOut, isLoading } = useAuth();
+  const { user, signOut, isLoading, demoEnabled } = useAuth();
   const [menuOpen, setMenuOpen] = useState(false);
   const [message, setMessage] = useState("");
   const navigate = useNavigate();
+  const isDemo = Boolean(user?.isDemo && demoEnabled);
 
   async function handleLogout() {
     try {
@@ -55,6 +56,7 @@ export function AppHeader({
           GitHub
         </Link>
       </div>
+      {isDemo && <span className="demo-badge">Demo</span>}
       <div className="account-wrap">
         <button
           aria-expanded={menuOpen}
@@ -80,7 +82,13 @@ export function AppHeader({
               role="menuitem"
               type="button"
             >
-              {isLoading ? "Signing out…" : "Sign out"}
+              {isLoading
+                ? isDemo
+                  ? "Exiting demo…"
+                  : "Signing out…"
+                : isDemo
+                  ? "Exit demo"
+                  : "Sign out"}
             </button>
           </div>
         )}
