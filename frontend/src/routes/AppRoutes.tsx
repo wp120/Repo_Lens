@@ -5,6 +5,7 @@ import { LoginPage } from "../pages/LoginPage";
 import { RegisterPage } from "../pages/RegisterPage";
 import { SettingsPage } from "../pages/SettingsPage";
 import { useAuth } from "../hooks/useAuth";
+import { ServerWakeupScreen } from "../components/ServerWakeupScreen";
 import { ProtectedRoute } from "./ProtectedRoute";
 
 function HomeRedirect() {
@@ -21,6 +22,17 @@ function HomeRedirect() {
 }
 
 export function AppRoutes() {
+  const { backendStatus, retryBackend } = useAuth();
+
+  if (backendStatus !== "ready") {
+    return (
+      <ServerWakeupScreen
+        unavailable={backendStatus === "unavailable"}
+        onRetry={() => void retryBackend()}
+      />
+    );
+  }
+
   return (
     <Routes>
       <Route path="/" element={<HomeRedirect />} />

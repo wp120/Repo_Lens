@@ -9,6 +9,11 @@ import {
   DEMO_SESSION_EXPIRED_MESSAGE,
   SESSION_EXPIRED_EVENT,
 } from "../config/demo";
+import {
+  getBackendStatus,
+  retryBackendWakeup,
+  subscribeBackendStatus,
+} from "../services/apiClient";
 import { authService } from "../services/authService";
 import { AuthContext } from "./auth-context";
 import type { User } from "../types/app";
@@ -18,6 +23,18 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [demoEnabled, setDemoEnabled] = useState(false);
   const [isLoading, setIsLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [backendStatus, setBackendStatus] = useState(getBackendStatus);
+
+  useEffect(() => subscribeBackendStatus(setBackendStatus), []);
+
+  const loadSession = useCallback(async () => {
+    const session = await authService.getSession();
+    setUser(session.user);
+    setDemoEnabled(session.demoEnabled);
+    if (session.sessionEnded === "demo_expired") {
+      setError(DEMO_SESSION_EXPIRED_MESSAGE);
+    }
+  }, []);
 
   useEffect(() => {
     let active = true;
@@ -109,26 +126,44 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     }
   }, []);
 
+  const retryBackend = useCallback(async () => {
+    setError(null);
+    setIsLoading(true);
+    try {
+      await retryBackendWakeup();
+      await loadSession();
+    } catch (reason) {
+      const message = toErrorMessage(reason);
+      setError(message);
+    } finally {
+      setIsLoading(false);
+    }
+  }, [loadSession]);
+
   const value = useMemo(
     () => ({
       user,
       demoEnabled,
       isLoading,
       error,
+      backendStatus,
       signIn,
       register,
       startDemo,
       signOut,
+      retryBackend,
     }),
     [
       user,
       demoEnabled,
       isLoading,
       error,
+      backendStatus,
       signIn,
       register,
       startDemo,
       signOut,
+      retryBackend,
     ],
   );
 

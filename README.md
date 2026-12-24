@@ -293,6 +293,8 @@ npm run start:embedding-worker --workspace=backend
 
 All three services share the same `DATABASE_URL`, `REDIS_URL`, GitHub, Voyage, and AI provider configuration. Set `VITE_API_URL` at frontend build time when the API is on a different origin, and set `FRONTEND_ORIGIN` on the API to the exact frontend origin.
 
+On sleeping hosts such as Render's free tier, the frontend shows a "Waking up RepoLens…" screen while the API starts up. The initial `GET /api/auth/me` triggers the cold start; if it fails with a network or gateway error, the frontend retries that request every `VITE_WAKE_RETRY_INTERVAL_MS` (default 2500 ms) for up to `VITE_WAKE_TIMEOUT_MS` (default 90000 ms), with each attempt capped at `VITE_WAKE_ATTEMPT_TIMEOUT_MS` (default 20000 ms). State-changing requests are never replayed automatically. If the API still cannot be reached after the timeout, the screen offers a **Try again** button instead of showing a raw "Failed to fetch" error. These `VITE_*` values are set at frontend build time. An external uptime ping can also keep a sleeping service awake so visitors never see the loading screen.
+
 For production:
 
 - Serve the frontend and API over HTTPS.
@@ -316,6 +318,9 @@ For production:
 | `SESSION_COOKIE_NAME` | Session cookie name                                              |
 | `FRONTEND_ORIGIN`     | Allowed Vite/browser origin                                      |
 | `VITE_API_URL`        | Optional frontend API base URL                                   |
+| `VITE_WAKE_TIMEOUT_MS` | Total frontend wake-up retry budget in ms (default: 90000)       |
+| `VITE_WAKE_RETRY_INTERVAL_MS` | Delay between frontend wake-up retries in ms (default: 2500) |
+| `VITE_WAKE_ATTEMPT_TIMEOUT_MS` | Per-attempt frontend wake-up timeout in ms (default: 20000) |
 | `COOKIE_SECURE`       | Enables secure cookies                                           |
 | `COOKIE_SAME_SITE`    | Cookie SameSite policy                                           |
 | `NODE_ENV`            | Enables production cookie and proxy behavior                     |
