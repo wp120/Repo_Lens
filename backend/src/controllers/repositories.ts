@@ -1,6 +1,7 @@
 import type { RequestHandler } from "express";
 import { z } from "zod";
 import { GitHubRepositoryError } from "../services/githubRepository.js";
+import { getOverviewStats } from "../services/overviewStats.js";
 import {
   getUserRepositories,
   resolveAndAttachRepository,
@@ -26,6 +27,23 @@ export const listRepositories: RequestHandler = async (
   }
   try {
     response.json(await getUserRepositories(userId));
+  } catch (error) {
+    next(error);
+  }
+};
+
+export const getRepositoryStats: RequestHandler = async (
+  request,
+  response,
+  next,
+) => {
+  const userId = request.session.userId;
+  if (!userId) {
+    response.status(401).json({ error: "Authentication required." });
+    return;
+  }
+  try {
+    response.json(await getOverviewStats(userId));
   } catch (error) {
     next(error);
   }

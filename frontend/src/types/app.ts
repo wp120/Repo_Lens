@@ -50,3 +50,34 @@ export interface Repository {
   url: string;
   branches: RepositoryBranch[];
 }
+
+export interface IngestionLimits {
+  lifetimeIngestionsPerUser: number;
+  repositorySizeKb: number;
+  indexableFileCount: number;
+  indexableSourceBytes: number;
+  maxFileSizeBytes: number;
+  maxChunkChars: number;
+  maxTokensPerChunk: number;
+  minChunkChars: number;
+  targetChunkChars: number;
+  chunkOverlapLines: number;
+  embeddingBatchSize: number;
+}
+
+export interface OverviewStats {
+  repositories: {
+    total: number;
+    private: number;
+    public: number;
+    unknown: number;
+  };
+  usage: {
+    readyBranches: number;
+    conversations: number;
+    ingestionsUsed: number;
+    ingestionLimit: number;
+    ingestionsRemaining: number;
+  };
+  limits: IngestionLimits;
+}

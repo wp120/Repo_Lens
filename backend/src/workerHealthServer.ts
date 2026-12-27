@@ -3,12 +3,34 @@ import http from "node:http";
 export interface WorkerHealthServerOptions {
   serviceName: string;
   getStatus?: () => Record<string, unknown>;
+  port?: number;
+  portEnvName?: string;
+  defaultPort?: number;
+}
+
+function resolvePort(options: WorkerHealthServerOptions): number {
+  if (options.port !== undefined) return options.port;
+
+  const candidateNames = [options.portEnvName, "PORT"].filter(
+    (name): name is string => typeof name === "string" && name.length > 0,
+  );
+
+  for (const name of candidateNames) {
+    const raw = process.env[name];
+    if (raw !== undefined && raw.trim() !== "") {
+      const value = Number(raw);
+      if (Number.isSafeInteger(value) && value >= 0) return value;
+      console.warn(`[${options.serviceName}] invalid ${name}; falling back`, { value: raw });
+    }
+  }
+
+  return options.defaultPort ?? 3000;
 }
 
 export function startWorkerHealthServer(
   options: WorkerHealthServerOptions,
 ): http.Server {
-  const port = Number(process.env.PORT ?? 3000);
+  const port = resolvePort(options);
   const server = http.createServer((req, res) => {
     if (req.method === "GET" && (req.url === "/health" || req.url === "/")) {
       const body = JSON.stringify({

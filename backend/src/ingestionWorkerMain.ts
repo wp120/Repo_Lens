@@ -12,6 +12,8 @@ logProcessMemory("process:start", { component: SERVICE_NAME });
 const worker = startIngestionWorker();
 const healthServer = startWorkerHealthServer({
   serviceName: SERVICE_NAME,
+  portEnvName: "INGESTION_WORKER_PORT",
+  defaultPort: 3000,
   getStatus: () => ({ worker: worker.isRunning() ? "running" : "stopped" }),
 });
 

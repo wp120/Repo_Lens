@@ -100,7 +100,7 @@ vercel.json          SPA rewrite configuration for Vercel deployments
    npm run dev:embedding-worker --workspace=backend
    ```
 
-   Each worker exposes its own health server on `PORT`, so give the workers ports that differ from the API. For example, set `PORT=3002` for the ingestion worker and `PORT=3003` for the embedding worker. Without both workers, ingestion jobs stay queued and branches remain `indexing`. Setting `INGESTION_WORKER_URL` and `EMBEDDING_WORKER_URL` enables the API's periodic worker heartbeat.
+   Each worker exposes its own health server on `PORT` (or a worker-specific port). Give the workers ports that differ from the API. For local dev, keep `PORT=3001` for the API and set `INGESTION_WORKER_PORT=3002` / `EMBEDDING_WORKER_PORT=3003` for the workers. Without both workers, ingestion jobs stay queued and branches remain `indexing`. Setting `INGESTION_WORKER_URL` and `EMBEDDING_WORKER_URL` enables the API's periodic worker heartbeat.
 
 The frontend is available at <http://127.0.0.1:5173>. The API listens on <http://127.0.0.1:3001> by default.
 
@@ -277,7 +277,7 @@ Repository and conversation routes require authentication. Most state-changing r
 
 The two GitHub flow start routes (`/connect` and `/install`) redirect browsers to GitHub. When called with `Accept: application/json` they return `{ authorizationUrl }` or `{ installationUrl }` instead, so the SPA can obtain the URL through an authenticated background request and then navigate itself. This keeps the flow working when the frontend and API are on different sites and the browser does not attach the session cookie to a cross-site top-level navigation.
 
-Each worker exposes `GET /health` (and `/`) on its own `PORT`; the response includes the service name and worker running status. The API does not aggregate these worker checks.
+Each worker exposes `GET /health` (and `/`) on its own health-server port (`PORT`, or `INGESTION_WORKER_PORT` / `EMBEDDING_WORKER_PORT`); the response includes the service name and worker running status. The API does not aggregate these worker checks.
 
 ## Deployment
 
@@ -324,12 +324,14 @@ For production:
 | `COOKIE_SECURE`       | Enables secure cookies                                           |
 | `COOKIE_SAME_SITE`    | Cookie SameSite policy                                           |
 | `NODE_ENV`            | Enables production cookie and proxy behavior                     |
-| `PORT`                | API port; each worker also binds this port for its health server |
+| `PORT`                | API listen port (workers also fall back to this)                 |
 
 ### Background workers
 
 | Variable                       | Purpose                                                 |
 | ------------------------------ | ------------------------------------------------------- |
+| `INGESTION_WORKER_PORT`        | Optional ingestion worker health-server port (defaults to `PORT`) |
+| `EMBEDDING_WORKER_PORT`        | Optional embedding worker health-server port (defaults to `PORT`) |
 | `INGESTION_WORKER_URL`         | Optional ingestion worker URL for API health heartbeats |
 | `EMBEDDING_WORKER_URL`         | Optional embedding worker URL for API health heartbeats |
 | `WORKER_HEARTBEAT_INTERVAL_MS` | Heartbeat interval in milliseconds (default: 600000)    |

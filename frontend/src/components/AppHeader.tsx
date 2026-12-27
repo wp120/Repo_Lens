@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import { useAuth } from "../hooks/useAuth";
 import { Icon } from "./Icon";
@@ -11,8 +11,30 @@ export function AppHeader({
   const { user, signOut, isLoading, demoEnabled } = useAuth();
   const [menuOpen, setMenuOpen] = useState(false);
   const [message, setMessage] = useState("");
+  const menuRef = useRef<HTMLDivElement>(null);
   const navigate = useNavigate();
   const isDemo = Boolean(user?.isDemo && demoEnabled);
+
+  useEffect(() => {
+    if (!menuOpen) return;
+
+    function handlePointerDown(event: PointerEvent) {
+      if (!menuRef.current?.contains(event.target as Node)) {
+        setMenuOpen(false);
+      }
+    }
+
+    function handleKeyDown(event: KeyboardEvent) {
+      if (event.key === "Escape") setMenuOpen(false);
+    }
+
+    document.addEventListener("pointerdown", handlePointerDown);
+    document.addEventListener("keydown", handleKeyDown);
+    return () => {
+      document.removeEventListener("pointerdown", handlePointerDown);
+      document.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [menuOpen]);
 
   async function handleLogout() {
     try {
@@ -57,7 +79,7 @@ export function AppHeader({
         </Link>
       </div>
       {isDemo && <span className="demo-badge">Demo</span>}
-      <div className="account-wrap">
+      <div className="account-wrap" ref={menuRef}>
         <button
           aria-expanded={menuOpen}
           aria-haspopup="menu"

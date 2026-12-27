@@ -12,6 +12,8 @@ logProcessMemory("process:start", { component: SERVICE_NAME });
 const worker = startChunkEmbeddingWorker();
 const healthServer = startWorkerHealthServer({
   serviceName: SERVICE_NAME,
+  portEnvName: "EMBEDDING_WORKER_PORT",
+  defaultPort: 3000,
   getStatus: () => ({ worker: worker.isRunning() ? "running" : "stopped" }),
 });
 

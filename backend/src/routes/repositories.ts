@@ -1,5 +1,6 @@
 import { Router } from "express";
 import {
+  getRepositoryStats,
   listRepositories,
   initiateIngestion,
   resolveRepository,
@@ -12,6 +13,7 @@ export const repositoriesRouter = Router();
 
 repositoriesRouter.use(requireAuth);
 repositoriesRouter.get("/", listRepositories);
+repositoriesRouter.get("/stats", getRepositoryStats);
 repositoriesRouter.post(
   "/resolve",
   requireCsrf,

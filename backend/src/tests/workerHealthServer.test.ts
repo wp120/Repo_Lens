@@ -22,3 +22,28 @@ test("worker health server responds on /health", async () => {
     await closeHttpServer(server);
   }
 });
+
+test("worker health server prefers a worker-specific port env over PORT", async () => {
+  const prevPort = process.env.PORT;
+  const prevWorkerPort = process.env.TEST_WORKER_PORT;
+  process.env.PORT = "9999";
+  process.env.TEST_WORKER_PORT = "0";
+  const server = startWorkerHealthServer({
+    serviceName: "test-worker",
+    portEnvName: "TEST_WORKER_PORT",
+  });
+  await new Promise<void>((resolve) => server.on("listening", () => resolve()));
+  const address = server.address();
+  assert.ok(address && typeof address === "object");
+
+  try {
+    assert.notEqual(address.port, 9999);
+    const res = await fetch(`http://127.0.0.1:${address.port}/health`);
+    assert.equal(res.status, 200);
+  } finally {
+    process.env.PORT = prevPort;
+    if (prevWorkerPort === undefined) delete process.env.TEST_WORKER_PORT;
+    else process.env.TEST_WORKER_PORT = prevWorkerPort;
+    await closeHttpServer(server);
+  }
+});

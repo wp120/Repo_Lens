@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { useNavigate, useOutletContext, useParams } from "react-router-dom";
 import { ConversationPanel } from "../components/ConversationPanel";
+import { OverviewPage } from "./OverviewPage";
 import type { Repository } from "../types/app";
 import { conversationService } from "../services/conversationService";
 import { useRef } from "react";
@@ -66,11 +67,13 @@ export function DashboardPage() {
     }
   }
 
+  if (showDefaultDashboard) return <OverviewPage />;
+
   return (
     <ConversationPanel
       branch={branch}
       conversation={conversation}
-      hasRepositories={repositories.length > 0 || showDefaultDashboard}
+      hasRepositories={repositories.length > 0}
       onAddRepository={onAddRepository}
       repository={repository}
       onSendMessage={sendMessage}
