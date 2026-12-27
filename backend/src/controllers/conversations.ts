@@ -80,6 +80,7 @@ export const retrieveConversation: RequestHandler = async (
     const conversation = await getConversation(id, conversationParam(request));
     response.json({
       ...conversation,
+      hasMessages: conversation.messages.length > 0,
       messages: conversation.messages.map((message) => ({
         ...message,
         citations: message.citations.map((citation) => {

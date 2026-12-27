@@ -46,6 +46,7 @@ export interface ConversationListItem {
   title: string;
   createdAt: Date;
   updatedAt: Date;
+  hasMessages: boolean;
   latestMessagePreview?: string;
 }
 
@@ -65,13 +66,33 @@ export async function createConversation(
   title?: string,
 ) {
   await requireBranchAccess(userId, branchIndexId);
-  return prisma.conversation.create({
+  const existingEmptyConversation = await prisma.conversation.findFirst({
+    where: {
+      userId,
+      branchIndexId,
+      messages: { none: {} },
+    },
+    orderBy: { updatedAt: "desc" },
+  });
+  if (existingEmptyConversation) {
+    return {
+      ...existingEmptyConversation,
+      hasMessages: false,
+      isExistingEmptyConversation: true,
+    };
+  }
+  const conversation = await prisma.conversation.create({
     data: {
       userId,
       branchIndexId,
       title: title?.trim() || "New conversation",
     },
   });
+  return {
+    ...conversation,
+    hasMessages: false,
+    isExistingEmptyConversation: false,
+  };
 }
 
 export async function listConversations(
@@ -87,6 +108,7 @@ export async function listConversations(
       title: true,
       createdAt: true,
       updatedAt: true,
+      _count: { select: { messages: true } },
       messages: {
         orderBy: { createdAt: "desc" },
         take: 1,
@@ -94,10 +116,14 @@ export async function listConversations(
       },
     },
   });
-  return conversations.map(({ messages, ...conversation }) => ({
-    ...conversation,
-    latestMessagePreview: messages[0]?.content.slice(0, 160),
-  }));
+  return conversations.map(({ messages, _count, ...conversation }) => {
+    const latestMessage = messages[0];
+    return {
+      ...conversation,
+      hasMessages: _count.messages > 0,
+      latestMessagePreview: latestMessage?.content.slice(0, 160),
+    };
+  });
 }
 
 export async function getConversation(userId: string, conversationId: string) {

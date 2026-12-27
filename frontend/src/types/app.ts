@@ -31,6 +31,8 @@ export interface Conversation {
   createdAt: string;
   updatedAt: string;
   messages: ChatMessage[];
+  hasMessages?: boolean;
+  isExistingEmptyConversation?: boolean;
   isLoading?: boolean;
 }
 

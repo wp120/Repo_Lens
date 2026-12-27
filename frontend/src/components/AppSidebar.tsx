@@ -36,11 +36,24 @@ export function AppSidebar({
 
   async function createConversation(branch: RepositoryBranch) {
     setNotice("");
+    const existingEmptyConversation = branch.conversations.find(
+      (conversation) => conversation.hasMessages === false,
+    );
+    if (existingEmptyConversation) {
+      navigate(`/dashboard/${branch.id}/${existingEmptyConversation.id}`);
+      onClose();
+      return;
+    }
     const conversation = await conversationService.create(branch.id).catch((error) => {
       setNotice(error instanceof Error ? error.message : "Could not create conversation.");
       return null;
     });
     if (!conversation) return;
+    if (conversation.isExistingEmptyConversation) {
+      navigate(`/dashboard/${branch.id}/${conversation.id}`);
+      onClose();
+      return;
+    }
     onRepositoriesChange(
       repositories.map((repository) => ({
         ...repository,

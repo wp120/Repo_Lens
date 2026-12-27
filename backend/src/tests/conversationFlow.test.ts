@@ -40,6 +40,13 @@ test("conversation flow isolates users and branches and cascades deletes", async
 
   try {
     const first = await createConversation(firstUser.id, branch.id);
+    await prisma.message.create({
+      data: {
+        conversationId: first.id,
+        role: "user",
+        content: "mark the first conversation as used",
+      },
+    });
     const second = await createConversation(firstUser.id, branch.id);
     assert.equal((await listConversations(firstUser.id, branch.id)).length, 2);
 
@@ -66,7 +73,10 @@ test("conversation flow isolates users and branches and cascades deletes", async
       },
     });
     const withCitation = await getConversation(firstUser.id, first.id);
-    assert.equal(withCitation.messages[0].citations[0].filePath, "src/index.ts");
+    const assistantWithCitation = withCitation.messages.find(
+      (message) => message.role === "assistant",
+    );
+    assert.equal(assistantWithCitation?.citations[0].filePath, "src/index.ts");
 
     await deleteConversation(firstUser.id, first.id);
     assert.equal(await prisma.message.count({ where: { conversationId: first.id } }), 0);

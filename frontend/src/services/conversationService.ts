@@ -20,6 +20,8 @@ interface ConversationResponse {
   createdAt: string;
   updatedAt: string;
   messages?: MessageResponse[];
+  hasMessages?: boolean;
+  isExistingEmptyConversation?: boolean;
 }
 
 interface SendMessageResponse {
@@ -44,6 +46,8 @@ function normalizeConversation(value: ConversationResponse): Conversation {
     updatedAt: value.updatedAt,
     createdAt: value.createdAt,
     messages: (value.messages ?? []).map(normalizeMessage),
+    hasMessages: value.hasMessages ?? (value.messages?.length ?? 0) > 0,
+    isExistingEmptyConversation: value.isExistingEmptyConversation,
   };
 }
 
@@ -56,7 +60,10 @@ export const conversationService = {
     return apiRequest<ConversationResponse[]>(`/api/conversations?branchId=${encodeURIComponent(branchId)}`).then((rows) => rows.map(normalizeSummary));
   },
   create(branchId: string, title?: string): Promise<Conversation> {
-    return apiMutate("/api/conversations", { branchId, ...(title ? { title } : {}) });
+    return apiMutate<ConversationResponse>(
+      "/api/conversations",
+      { branchId, ...(title ? { title } : {}) },
+    ).then(normalizeConversation);
   },
   get(id: string): Promise<Conversation> {
     return apiRequest<ConversationResponse>(`/api/conversations/${id}`).then(normalizeConversation);
