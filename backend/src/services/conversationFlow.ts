@@ -30,6 +30,7 @@ export interface RetrievedChunk {
 
 export interface SendMessageResponse {
   assistant: PersistedMessage;
+  title: string;
 }
 
 export interface PersistedMessage {
@@ -146,6 +147,16 @@ export async function sendConversationMessage(
   clientId: string,
 ): Promise<SendMessageResponse> {
   const conversation = await getConversation(userId, conversationId);
+  const title =
+    conversation.title === "New conversation"
+      ? titleFromMessage(content)
+      : conversation.title;
+  if (conversation.title === "New conversation") {
+    await prisma.conversation.update({
+      where: { id: conversationId },
+      data: { title },
+    });
+  }
   const existingUser = await prisma.message.findUnique({
     where: {
       conversationId_clientId: { conversationId, clientId },
@@ -169,6 +180,7 @@ export async function sendConversationMessage(
           conversationId,
           existingUser.id,
         ),
+        title,
       };
     }
   }
@@ -196,6 +208,7 @@ export async function sendConversationMessage(
             conversationId,
             concurrentUser.id,
           ),
+          title,
         };
       }
       throw new ConversationError(
@@ -236,9 +249,6 @@ export async function sendConversationMessage(
         where: { id: conversationId },
         data: {
           updatedAt: new Date(),
-          ...(conversation.title === "New conversation"
-            ? { title: titleFromMessage(content) }
-            : {}),
         },
       });
       await tx.message.update({
@@ -249,6 +259,7 @@ export async function sendConversationMessage(
     });
     return {
       assistant: await findPersistedAssistant(conversationId, userMessage.id),
+      title,
     };
   } catch (error) {
     await prisma.message.update({

@@ -24,6 +24,7 @@ interface ConversationResponse {
 
 interface SendMessageResponse {
   assistant: MessageResponse;
+  title: string;
 }
 
 function normalizeMessage(value: MessageResponse): ChatMessage {
@@ -66,10 +67,13 @@ export const conversationService = {
   delete(id: string): Promise<void> {
     return apiMutate(`/api/conversations/${id}`, undefined, "DELETE");
   },
-  send(id: string, content: string, clientId: string): Promise<{ assistant: ChatMessage }> {
+  send(id: string, content: string, clientId: string): Promise<{ assistant: ChatMessage; title: string }> {
     return apiMutate<SendMessageResponse>(
       `/api/conversations/${id}/messages`,
       { content, clientId },
-    ).then((response) => ({ assistant: normalizeMessage(response.assistant) }));
+    ).then((response) => ({
+      assistant: normalizeMessage(response.assistant),
+      title: response.title,
+    }));
   },
 };

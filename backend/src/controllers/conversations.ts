@@ -143,6 +143,7 @@ export const sendMessage: RequestHandler = async (request, response, next) => {
     );
     const payload: SendMessageResponse = {
       assistant: assistant.assistant,
+      title: assistant.title,
     };
     response.json(payload);
   } catch (error) {

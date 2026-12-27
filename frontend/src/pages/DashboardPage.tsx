@@ -48,12 +48,32 @@ export function DashboardPage() {
     if (!conversation) return;
     const clientId = pendingClientId.current ?? crypto.randomUUID();
     pendingClientId.current = clientId;
-    setConversation((current) => current ? { ...current, isLoading: true } : current);
+
+    if (conversation.title === "New conversation") {
+      const optimisticTitle = titleFromMessage(content);
+      setConversation((current) =>
+        current ? { ...current, title: optimisticTitle, isLoading: true } : current,
+      );
+      onRepositoriesChange(
+        repositories.map((repository) => ({
+          ...repository,
+          branches: repository.branches.map((branch) => ({
+            ...branch,
+            conversations: branch.conversations.map((item) =>
+              item.id === conversation.id ? { ...item, title: optimisticTitle } : item,
+            ),
+          })),
+        })),
+      );
+    } else {
+      setConversation((current) => current ? { ...current, isLoading: true } : current);
+    }
     try {
-      const { assistant } = await conversationService.send(conversation.id, content, clientId);
+      const { assistant, title } = await conversationService.send(conversation.id, content, clientId);
       pendingClientId.current = null;
       setConversation((current) => current ? {
         ...current,
+        title,
         isLoading: false,
         messages: [
           ...current.messages,
@@ -61,6 +81,17 @@ export function DashboardPage() {
           assistant,
         ],
       } : current);
+      onRepositoriesChange(
+        repositories.map((repository) => ({
+          ...repository,
+          branches: repository.branches.map((branch) => ({
+            ...branch,
+            conversations: branch.conversations.map((item) =>
+              item.id === conversation.id ? { ...item, title } : item,
+            ),
+          })),
+        })),
+      );
     } catch (error) {
       setConversation((current) => current ? { ...current, isLoading: false } : current);
       throw error;
@@ -79,4 +110,10 @@ export function DashboardPage() {
       onSendMessage={sendMessage}
     />
   );
+}
+
+function titleFromMessage(content: string) {
+  const words = content.trim().replace(/\s+/g, " ").split(" ");
+  const title = words.slice(0, 8).join(" ");
+  return title.length > 50 ? `${title.slice(0, 47)}...` : title;
 }
