@@ -52,7 +52,9 @@ export function DashboardPage() {
     if (conversation.title === "New conversation") {
       const optimisticTitle = titleFromMessage(content);
       setConversation((current) =>
-        current ? { ...current, title: optimisticTitle, isLoading: true } : current,
+        current
+          ? { ...current, title: optimisticTitle, hasMessages: true, isLoading: true }
+          : current,
       );
       onRepositoriesChange(
         repositories.map((repository) => ({
@@ -60,7 +62,9 @@ export function DashboardPage() {
           branches: repository.branches.map((branch) => ({
             ...branch,
             conversations: branch.conversations.map((item) =>
-              item.id === conversation.id ? { ...item, title: optimisticTitle } : item,
+              item.id === conversation.id
+                ? { ...item, title: optimisticTitle, hasMessages: true }
+                : item,
             ),
           })),
         })),
@@ -74,6 +78,7 @@ export function DashboardPage() {
       setConversation((current) => current ? {
         ...current,
         title,
+        hasMessages: true,
         isLoading: false,
         messages: [
           ...current.messages,
@@ -87,7 +92,9 @@ export function DashboardPage() {
           branches: repository.branches.map((branch) => ({
             ...branch,
             conversations: branch.conversations.map((item) =>
-              item.id === conversation.id ? { ...item, title } : item,
+              item.id === conversation.id
+                ? { ...item, title, hasMessages: true }
+                : item,
             ),
           })),
         })),
